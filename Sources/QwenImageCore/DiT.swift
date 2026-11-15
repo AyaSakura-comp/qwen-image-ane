@@ -184,6 +184,9 @@ public final class DiTRunner {
     /// key split keeps each [32,512,1570] score block at the size where the elementwise passes stay fast).
     func imageAttention(T: Int, chunks n: Int) throws -> Program {
         let (CA, KB) = n % 4 == 0 ? (4 * C, 2) : n % 2 == 0 ? (2 * C, 1) : (C, 1)
+        return try imageAttention(T: T, rows: CA, KB: KB)
+    }
+    func imageAttention(T: Int, rows CA: Int, KB: Int) throws -> Program {
         if let p = attnImage[T * 100_000 + CA] { return p }
         let name = "attn_c\(CA)_t\(T)_kb\(KB)"
         try attentionMIL(C: CA, T: T, KB: KB).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
@@ -314,7 +317,8 @@ public final class DiTRunner {
         var rng = GaussianRNG(seed: seed)
         var lat = rng.normals(S * 64)
         let t2 = Date()
-        let nsteps = sigmas.count - 1
+        var nsteps = sigmas.count - 1
+        if let m = ProcessInfo.processInfo.environment["QIMG_MAX_STEPS"].flatMap({ Int($0) }) { nsteps = min(nsteps, m) }  // timing only
         timings.perStep = []
         for i in 0..<nsteps {
             let tsStart = Date()
@@ -394,7 +398,15 @@ public final class DiTRunner {
             ic.withUnsafeBufferPointer { ANEView(rebasing: p["p0_qkv", "d_cos"], to: hb.CS[c].ptr).write($0.baseAddress! + c * C * HD) }
             isn.withUnsafeBufferPointer { ANEView(rebasing: p["p0_qkv", "e_sin"], to: hb.SN[c].ptr).write($0.baseAddress! + c * C * HD) }
         }
-        g.prepare(T: T)
+        if hb.aneChunks > 0 {
+            let ai = try imageAttention(T: T, rows: 4 * C, KB: 2)
+            guard ai["p0_attn", "a_q"].contiguous, ai["p0_attn", "o_o"].contiguous, ai["p0_attn", "b_k"].contiguous else {
+                FileHandle.standardError.write("qimg: padded ANE attention layout; GPU attention off\n".data(using: .utf8)!)
+                return nil
+            }
+            hb.aneAttn = ai
+        }
+        g.prepare(T: T, groups: hb.groups)
         return hb
     }
 
@@ -406,7 +418,8 @@ public final class DiTRunner {
     func stepHybrid(row: Int, latp: [Float16], hb: HybridBuffers, txtKV: [([Float16], [Float16])],
                     progress: (Int) -> Void) throws -> [Float16] {
         let g = hb.gpu, n = hb.n, T = hb.T, L = hb.L, S = hb.S, nb = blockCount, key = "h\(hb.id)"
-        var tq: UInt64 = 0, ta: UInt64 = 0, tp: UInt64 = 0, tc: UInt64 = 0
+        var tq: UInt64 = 0, ta: UInt64 = 0, tp: UInt64 = 0, tc: UInt64 = 0, tn: UInt64 = 0
+        let c0 = n - hb.aneChunks   // chunks c0..<n: attention on the ANE (4 per eval), the rest on the GPU
         for c in 0..<n {
             latp.withUnsafeBufferPointer { imgIn["p0_main", "a_z"].write($0.baseAddress! + c * C * 64) }
             let r = try imgIn.cachedRequest("\(key)/in/\(c)") { try imgIn.request("p0_main", outputs: ["o_x": hb.X[0][c].surf]) }
@@ -437,8 +450,25 @@ public final class DiTRunner {
         func gather(_ b: Int, _ c: Int) {
             g.gather(kc: hb.KC[c], vc: hb.VC[c], kd: hb.KV[b & 1][0], vd: hb.KV[b & 1][1], T: T, row0: L + c * C, nr: min(C, S - c * C))
         }
-        func attend(_ b: Int) -> [UInt64] {
-            (0..<n).map { c in g.attention(q: hb.QC[c], k: hb.KV[b & 1][0], v: hb.KV[b & 1][1], o: hb.OC[c], T: T) }
+        func aneAttend(_ b: Int, _ c: Int) throws {   // chunks c..<c+4 on the ANE (K/V gathers are complete: an
+            let ai = hb.aneAttn!                           // earlier GPU chunk, queued after them, was waited for)
+            let t0 = tick()
+            let AQ = ai["p0_attn", "a_q"].f16, AO = ai["p0_attn", "o_o"].f16, CA = 4 * C
+            for j in 0..<4 { for h in 0..<NH { memcpy(AQ + (h * CA + j * C) * HD, hb.QC[c + j].f16 + h * C * HD, C * HD * 2) } }
+            let r = try ai.cachedRequest("\(key)/a\(b & 1)") {
+                try ai.request("p0_attn", inputs: ["b_k": hb.KV[b & 1][0].surf, "c_v": hb.KV[b & 1][1].surf])
+            }
+            try ai.eval(request: r, "p0_attn")
+            for j in 0..<4 { memcpy(hb.OC[c + j].ptr, AO + j * C * H, C * H * 2) }
+            tn += tick() - t0
+        }
+        func attend(_ b: Int) -> [UInt64] {   // event value per GPU chunk (chunks of one group share it)
+            var ev: [UInt64] = [], c = 0
+            for G in hb.groups {
+                let e = g.attention(q: Array(hb.QC[c..<(c + G)]), k: hb.KV[b & 1][0], v: hb.KV[b & 1][1], o: Array(hb.OC[c..<(c + G)]), T: T)
+                ev += Array(repeating: e, count: G); c += G
+            }
+            return ev
         }
         var p = try blocks.get(0)
         setMod(p, row: row)
@@ -451,7 +481,11 @@ public final class DiTRunner {
             if pn != nil { putText(b + 1) }
             let s = b & 1
             for c in 0..<n {
-                let t0 = tick(); try g.wait(ev[c]); ta += tick() - t0
+                if c < c0 {
+                    let t0 = tick(); try g.wait(ev[c]); ta += tick() - t0
+                } else if (c - c0) % 4 == 0 {
+                    try aneAttend(b, c)
+                }
                 try post(p, s, c)
                 if let pn { try qkv(pn, 1 - s, c); gather(b + 1, c) }
             }
@@ -467,7 +501,9 @@ public final class DiTRunner {
             v.withUnsafeMutableBufferPointer { final["p0_main", "o_v"].read($0.baseAddress! + c * C * 64) }
         }
         if QIMG_PROFILE {
-            for (k, v) in [("qkv", tq), ("attn", ta), ("post", tp), ("copy", tc)] { timings.phase[k, default: 0] += Double(v) / 1e9 }
+            for (k, v) in [("qkv", tq), ("attn", ta), ("post", tp), ("copy", tc), ("attn_ane", tn)] { timings.phase[k, default: 0] += Double(v) / 1e9 }
+            let (gs, es) = g.takeStats()
+            timings.phase["gpu_busy", default: 0] += gs; timings.phase["gpu_encode", default: 0] += es
         }
         return v
     }
@@ -487,6 +523,13 @@ final class HybridBuffers {
     let CS: [SharedSurface], SN: [SharedSurface]
     let KC: [SharedSurface], VC: [SharedSurface], QC: [SharedSurface], OC: [SharedSurface]
     let KV: [[SharedSurface]]                // [2][k, v] attention K/V [32][T][128], double-buffered across blocks
+    /// GPU attention dispatch sizes in chunks: the first chunk alone (the ANE waits on it at every block start),
+    /// then groups of QIMG_GPU_GROUP chunks (default 1: on the M4 larger groups lengthen the ANE waits more than the saved K/V traffic helps).
+    let groups: [Int]
+    /// Trailing chunks whose attention runs on the ANE (multiple of 4) when the GPU alone would be the bottleneck
+    /// (long sequences: GPU SDPA cost grows with T and slows down next to the ANE). QIMG_ANE_ATTN_CHUNKS overrides.
+    let aneChunks: Int
+    var aneAttn: Program? = nil
 
     init(gpu: GPUAttention, n: Int, C: Int, T: Int, L: Int, S: Int, cosView: ANEView, sinView: ANEView) throws {
         HybridBuffers.counter += 1
@@ -503,5 +546,18 @@ final class HybridBuffers {
         CS = try list(cosView.storageBytes); SN = try list(sinView.storageBytes)
         KC = try list(hb); VC = try list(hb); QC = try list(hb); OC = try list(xb)
         KV = [[try mk(kvb), try mk(kvb)], [try mk(kvb), try mk(kvb)]]
+        let env = ProcessInfo.processInfo.environment
+        // balance A = n (g - l) / (g + a), M4 numbers measured while both units run: GPU ~1.55e-3*T ms per chunk,
+        // ANE qkv+post ~5 ms per chunk, ANE attention ~1.2e-3*T ms per chunk plus the extra GPU slowdown it causes
+        // (shared DRAM bandwidth) ~1.4e-3*T. 720p (T 3140): 0; 1080p (T 7016, 55 chunks): 8 (sweep: A 0/4/8/12/16/24
+        // -> 20.3/18.2/19.1/18.4/19.7/20.8 s/step).
+        let g = 1.55e-3 * Double(T), l = 5.0, a = 2.6e-3 * Double(T)
+        let est = Int(Double(n) * max(0, g - l) / (g + a) / 4) * 4
+        let A = min(Int(env["QIMG_ANE_ATTN_CHUNKS"] ?? "").map { $0 / 4 * 4 } ?? est, (n - 1) / 4 * 4)
+        aneChunks = max(0, A)
+        let G = max(1, Int(env["QIMG_GPU_GROUP"] ?? "") ?? 1)
+        var gs = [1], left = n - aneChunks - 1
+        while left > 0 { gs.append(min(G, left)); left -= min(G, left) }
+        groups = gs
     }
 }

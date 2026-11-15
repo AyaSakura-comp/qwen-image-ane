@@ -1,5 +1,23 @@
 import Foundation
 import BackgroundTasks
+import UIKit
+
+/// Foreground state readable from the generation thread. iOS refuses GPU work from background apps (unless a
+/// continued-processing task was granted the GPU resource: entitlement
+/// com.apple.developer.background-tasks.continued-processing.gpu + request.requiredResources = .gpu), so the DiT
+/// runs its steps ANE-only while the app is in the background (Options.gpuAllowed, polled per denoise step).
+final class AppActivity {
+    static let shared = AppActivity()
+    private let lock = NSLock()
+    private var fg = true
+    var foreground: Bool { lock.lock(); defer { lock.unlock() }; return fg }
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in self?.set(false) }
+        nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in self?.set(true) }
+    }
+    private func set(_ v: Bool) { lock.lock(); fg = v; lock.unlock() }
+}
 
 /// Long ANE jobs (prepare / generate) keep running when the user switches apps: on iOS 26+ they run inside a
 /// BGContinuedProcessingTask (system progress UI, no suspension); otherwise on a plain thread.
