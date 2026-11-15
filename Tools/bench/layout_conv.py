@@ -187,8 +187,8 @@ def io_spec(variant, S):
     return qkv_in, qkv_out, post_in, [("o_x", [1, H, 1, S])]
 
 
-ROWMAJOR = lambda v: v == "base" or v.startswith("sp") or v.startswith("fs")  # noqa: E731
-BASEIO = lambda v: v in ("base", "hyb") or v.startswith("sp") or v.startswith("fs")  # noqa: E731
+ROWMAJOR = lambda v: v in ("base", "cvt") or v.startswith("sp") or v.startswith("fs")  # noqa: E731
+BASEIO = lambda v: v in ("base", "hyb", "cvt") or v.startswith("sp") or v.startswith("fs")  # noqa: E731
 
 
 def build(g, variant, S, block=0):
@@ -210,8 +210,10 @@ def build(g, variant, S, block=0):
         W.fp16("nq", nq.reshape(HD, 1)); W.fp16("nk", nk.reshape(HD, 1))
     qi, qo, pi, po = io_spec(variant, S)
     f0, f1 = Fn("p0_qkv", qi, W), Fn("p1_post", pi, W)
-    if variant == "base":
+    if variant in ("base", "cvt"):  # cvt: convert_dit.py's own procedures with its default sub-chunk split
+        sub, cd.SUB = cd.SUB, (0 if variant == "base" else cd.SUB)
         cd.qkv_fn(f0, S); cd.post_fn(f1, S)
+        cd.SUB = sub
     elif variant.startswith("fs"):
         cd.qkv_fn(f0, S); post_fsplit(f1, S, int(variant[2:]))
     elif variant.startswith("sp"):
