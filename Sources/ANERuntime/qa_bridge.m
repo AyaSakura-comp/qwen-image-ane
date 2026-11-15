@@ -67,3 +67,17 @@ void qa_surface_free(void *s) { if (s) CFRelease((IOSurfaceRef)s); }
 void qa_bind(void *h, int proc, int isOut, int i, void *surf) {
     [(__bridge ANEProgram *)h bindSurface:(IOSurfaceRef)surf isOutput:isOut index:i procedure:proc];
 }
+
+int qa_submit(void *h, int proc) {
+    NSError *e = nil;
+    BOOL ok = [(__bridge ANEProgram *)h submit:proc error:&e];
+    if (!ok) fprintf(stderr, "qa_submit: %s\n", e.description.UTF8String);
+    return ok ? 0 : -1;
+}
+int qa_wait(void *h, int proc) {
+    NSError *e = nil;
+    BOOL ok = [(__bridge ANEProgram *)h wait:proc error:&e];
+    if (!ok) fprintf(stderr, "qa_wait: %s\n", e.description.UTF8String);
+    return ok ? 0 : -1;
+}
+int qa_clone(void *h, int proc) { return [(__bridge ANEProgram *)h cloneProcedure:proc]; }

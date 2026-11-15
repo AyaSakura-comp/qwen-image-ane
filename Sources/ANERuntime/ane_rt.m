@@ -87,6 +87,12 @@ static double now_s(void) {
 @property (nonatomic, assign) int procIndex;
 @property (nonatomic, strong) NSArray<NSDictionary *> *inLayouts;
 @property (nonatomic, strong) NSArray<NSDictionary *> *outLayouts;
+// Async path: a second request (same surfaces) carrying a completion handler, so evaluateWithQoS returns as soon
+// as the work is queued; `done` counts finished evaluations, `pending` the ones submitted but not yet waited for.
+@property (nonatomic, strong) id asyncRequest;
+@property (nonatomic, strong) dispatch_semaphore_t done;
+@property (nonatomic, assign) int pending;
+@property (atomic, assign) int failed;
 @end
 @implementation ANEProc
 - (void)dealloc {
@@ -115,11 +121,30 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
     return s;
 }
 
+static void build_requests(ANEProc *pr) {
+    pr.request = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
+        @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+        pr.wIn, pr.iIn, pr.wOut, pr.iOut, nil, nil, @(pr.procIndex));
+    pr.asyncRequest = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
+        @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+        pr.wIn, pr.iIn, pr.wOut, pr.iOut, nil, nil, @(pr.procIndex));
+    if (!pr.done) pr.done = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = pr.done;
+    __weak ANEProc *weak = pr;
+    // Called on a framework notification thread when the ANE signals completion. The block is declared with integer
+    // arguments (BOOL success, NSError *error in registers): ABI-safe without retaining a possibly-NULL error object.
+    void (^h)(uint64_t, uint64_t) = ^(uint64_t ok, uint64_t err) {
+        if (!(ok & 0xff) || err) weak.failed = 1;
+        dispatch_semaphore_signal(done);
+    };
+    ((void(*)(id, SEL, id))objc_msgSend)(pr.asyncRequest, @selector(setCompletionHandler:), h);
+}
+
 @implementation ANEProgram {
     id _model;
     BOOL _wasCached;
     NSString *_tmpDir;
-    NSArray<ANEProc *> *_procs;
+    NSMutableArray<ANEProc *> *_procs;
 }
 
 static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NSDictionary *perFileHashes, NSString *hex) {
@@ -209,6 +234,8 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
     }
     double t1 = now_s();
     if (!ok) { [fm removeItemAtPath:td error:nil]; if (error) *error = e; return nil; }
+    if (getenv("ANE_RT_PERFMASK"))  // experiments: ask the driver for per-request performance stats
+        ((void(*)(id, SEL, unsigned))objc_msgSend)(mdl, @selector(setPerfStatsMask:), (unsigned)strtoul(getenv("ANE_RT_PERFMASK"), 0, 0));
     ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(mdl, @selector(loadWithQoS:options:error:), 21, @{}, &e);
     if (!ok && cached) {
         // Stale cache entry: compile for real and retry.
@@ -289,9 +316,7 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
         pr.inNames = inN; pr.outNames = outN;
         pr.inLayouts = inL; pr.outLayouts = outL;
         pr.wIn = wi; pr.wOut = wo; pr.iIn = ii; pr.iOut = oi; pr.procIndex = (int)pi;
-        pr.request = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
-            @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
-            wi, ii, wo, oi, nil, nil, @(pi));
+        build_requests(pr);
         [list addObject:pr];
     }
     p->_procs = list;
@@ -324,9 +349,53 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
         CFRelease(pr.ins[i]); pr.ins[i] = surf; pr.wIn[i] = obj;
         pr.inPtrs[i] = IOSurfaceGetBaseAddress(surf);
     }
-    pr.request = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
-        @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
-        pr.wIn, pr.iIn, pr.wOut, pr.iOut, nil, nil, @(pr.procIndex));
+    if (pr.pending) [self wait:p error:nil];
+    build_requests(pr);
+}
+
+- (BOOL)submit:(int)pi error:(NSError **)error {
+    ANEProc *pr = _procs[pi];
+    NSError *e = nil;
+    BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(_model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, pr.asyncRequest, &e);
+    if (ok) pr.pending++;
+    else if (error) *error = e;
+    return ok;
+}
+
+- (BOOL)wait:(int)pi error:(NSError **)error {
+    ANEProc *pr = _procs[pi];
+    for (; pr.pending > 0; pr.pending--) dispatch_semaphore_wait(pr.done, DISPATCH_TIME_FOREVER);
+    if (pr.failed) {
+        pr.failed = 0;
+        if (error) *error = [NSError errorWithDomain:@"ANE" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"async evaluation failed"}];
+        return NO;
+    }
+    return YES;
+}
+
+- (int)pending:(int)pi { return _procs[pi].pending; }
+
+- (int)cloneProcedure:(int)pi {
+    ANEProc *src = _procs[pi];
+    ANEProc *pr = [ANEProc new];
+    pr.nIn = src.nIn; pr.nOut = src.nOut;
+    pr.ins = calloc(src.nIn, sizeof(IOSurfaceRef)); pr.outs = calloc(src.nOut, sizeof(IOSurfaceRef));
+    pr.inPtrs = calloc(src.nIn, sizeof(void *)); pr.outPtrs = calloc(src.nOut, sizeof(void *));
+    NSMutableArray *wi = [NSMutableArray array], *wo = [NSMutableArray array];
+    for (int i = 0; i < src.nIn; i++) {
+        pr.ins[i] = make_surface(IOSurfaceGetAllocSize(src.ins[i]), &pr.inPtrs[i]);
+        [wi addObject:((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), pr.ins[i])];
+    }
+    for (int i = 0; i < src.nOut; i++) {
+        pr.outs[i] = make_surface(IOSurfaceGetAllocSize(src.outs[i]), &pr.outPtrs[i]);
+        [wo addObject:((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), pr.outs[i])];
+    }
+    pr.wIn = wi; pr.wOut = wo; pr.iIn = [src.iIn mutableCopy]; pr.iOut = [src.iOut mutableCopy];
+    pr.inNames = src.inNames; pr.outNames = src.outNames; pr.inLayouts = src.inLayouts; pr.outLayouts = src.outLayouts;
+    pr.procIndex = src.procIndex;
+    build_requests(pr);
+    [_procs addObject:pr];
+    return (int)_procs.count - 1;
 }
 
 - (BOOL)eval:(int)pi error:(NSError **)error {
@@ -336,6 +405,8 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
     return ok;
 }
 
+- (id)aneModel { return _model; }
+- (id)aneRequest:(int)p { return _procs[p].request; }
 - (NSDictionary *)inputLayout:(int)i procedure:(int)p { return _procs[p].inLayouts[i]; }
 - (NSDictionary *)outputLayout:(int)i procedure:(int)p { return _procs[p].outLayouts[i]; }
 - (NSArray<NSString *> *)inputNames:(int)p { return _procs[p].inNames; }
@@ -346,6 +417,7 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
 - (void *)outputPtr:(int)i procedure:(int)p { return _procs[p].outPtrs[i]; }
 
 - (void)dealloc {
+    for (NSUInteger i = 0; i < _procs.count; i++) if (_procs[i].pending) [self wait:(int)i error:nil];
     if (_model) {
         NSError *e = nil;
         ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(_model, @selector(unloadWithQoS:error:), 21, &e);

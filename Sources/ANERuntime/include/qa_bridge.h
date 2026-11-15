@@ -22,6 +22,11 @@ int qa_compile_count(void);
 void *qa_surface_new(uint64_t bytes, void **ptr);
 void qa_surface_free(void *s);
 void qa_bind(void *h, int proc, int isOut, int i, void *surf);
+/// Async: queue procedure `proc` (returns at once; requests of a process run in submission order), wait for it,
+/// and clone a procedure with fresh surfaces (returns the new procedure index) for double buffering.
+int qa_submit(void *h, int proc);
+int qa_wait(void *h, int proc);
+int qa_clone(void *h, int proc);
 #ifdef __cplusplus
 }
 #endif

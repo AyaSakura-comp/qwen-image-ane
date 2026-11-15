@@ -42,6 +42,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isCompiledMIL:(NSString *)mil weights:(nullable NSData *)weights;
 /// Synchronous evaluation of procedure `p`.
 - (BOOL)eval:(int)p error:(NSError * _Nullable * _Nullable)error;
+/// Asynchronous evaluation: queues procedure `p` on the ANE and returns immediately (the ANE runs queued requests of a
+/// process in submission order). Do not touch its output surfaces (or overwrite its inputs) before -wait:.
+- (BOOL)submit:(int)p error:(NSError * _Nullable * _Nullable)error;
+/// Blocks until every submitted evaluation of `p` has finished; NO if one of them failed.
+- (BOOL)wait:(int)p error:(NSError * _Nullable * _Nullable)error;
+- (int)pending:(int)p;
+/// Adds a copy of procedure `p` with its own fresh I/O surfaces (double buffering); returns the new procedure index.
+- (int)cloneProcedure:(int)p;
 - (IOSurfaceRef)inputSurface:(int)i procedure:(int)p;
 - (IOSurfaceRef)outputSurface:(int)i procedure:(int)p;
 - (void *)inputPtr:(int)i procedure:(int)p;   // base address (surface stays CPU-mapped)
@@ -54,6 +62,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSString *> *)outputNames:(int)p;
 /// Replace a procedure's input/output surface (e.g. one buffer shared by many programs); rebuilds the request.
 - (void)bindSurface:(IOSurfaceRef)surf isOutput:(BOOL)isOut index:(int)i procedure:(int)p;
+/// Private framework objects (_ANEInMemoryModel / _ANERequest of procedure p) for experiments.
+- (id)aneModel;
+- (id)aneRequest:(int)p;
 @property (nonatomic, readonly) double compileSeconds;
 /// YES when aned already had the compiled program (compile was skipped).
 @property (nonatomic, readonly) BOOL loadedFromCache;
