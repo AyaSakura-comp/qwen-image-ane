@@ -18,6 +18,16 @@ struct ContentView: View {
                             .padding(6)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemBackground)))
                     }
+                    Toggle("Enhance prompt (Gemma on the ANE)", isOn: $model.enhance).font(.callout)
+                    if !model.enhancedPrompt.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Enhanced prompt").font(.caption).foregroundStyle(.secondary)
+                            Text(model.enhancedPrompt).font(.caption).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
+                        }
+                    }
                     Picker("Size", selection: $model.size) {
                         ForEach(SizePreset.all) { Text($0.name).tag($0) }
                     }

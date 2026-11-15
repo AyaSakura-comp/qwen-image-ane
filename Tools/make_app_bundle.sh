@@ -29,6 +29,13 @@ for s in $ROOT/models/ane/te_lut8 $ROOT/models/ane/dit_lut8 $ROOT/models/ane/vae
   n=stale_$(basename "$(dirname "$s")")_$(basename "$s"); mkdir -p "$OUT/$n"
   cp "$s/manifest.json" "$OUT/$n/"; cp "$s"/*.mil "$OUT/$n/" 2>/dev/null || true
 done
+# Gemma 4 E2B (prompt enhancer): the GGUF is read at runtime (embeddings), so shipping it costs no extra copy
+G=${GEMMA_DIR:-/Volumes/Transcend/Developer/models}
+if [ -f "$G/gemma-4-e2b/gemma-4-E2B_q4_0-it.gguf" ] && [ "${NO_GEMMA:-0}" != 1 ]; then
+  mkdir -p "$OUT/gemma/assistant"
+  cp "$G/gemma-4-e2b/gemma-4-E2B_q4_0-it.gguf" "$OUT/gemma/"
+  cp "$G/gemma-4-e2b-assistant/config.json" "$G/gemma-4-e2b-assistant/model.safetensors" "$OUT/gemma/assistant/" 2>/dev/null || true
+fi
 find "$OUT" -name '._*' -delete
 date +%s > "$OUT/bundle_id.txt"
 [ $WITH = 1 ] && touch "$OUT/with_weights"

@@ -1,5 +1,6 @@
 import SwiftUI
 import QwenImageCore
+import GemmaPrompt
 import Photos
 import UIKit
 
@@ -34,6 +35,9 @@ let defaultPrompt = "anime illustration, a cheerful bunny girl with long silver 
 @MainActor
 final class GeneratorModel: ObservableObject {
     @Published var prompt = defaultPrompt
+    /// Rewrite the prompt with Gemma 4 E2B (on the ANE) into the detailed Qwen-Image prompt style before generating.
+    @Published var enhance = true
+    @Published var enhancedPrompt = ""
     @Published var size = SizePreset.all[0]
     @Published var seed: UInt64 = 42
     @Published var running = false
@@ -321,13 +325,44 @@ final class GeneratorModel: ObservableObject {
         }
     }
 
+    /// Gemma files: shipped in the app (AppModels/gemma) or pushed to Documents/models/gemma.
+    var gemmaDir: URL? {
+        for base in [bundleModels, docsModels].compactMap({ $0 }) {
+            let d = base.appendingPathComponent("gemma")
+            if FileManager.default.fileExists(atPath: d.appendingPathComponent("gemma-4-E2B_q4_0-it.gguf").path) { return d }
+        }
+        return nil
+    }
+
+    /// Runs on the job thread: returns the enhanced prompt (or the original one if Gemma is unavailable / fails).
+    nonisolated func enhancePrompt(_ prompt: String, gemma: URL, job: BackgroundJob,
+                                   ui: @escaping (String, String) -> Void) -> String {
+        let cache = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("gemma-ane")
+        do {
+            ui("Loading Gemma (prompt enhancer)", "")
+            let pe = try PromptEnhancer(ggufURL: gemma.appendingPathComponent("gemma-4-E2B_q4_0-it.gguf"),
+                                        drafterDir: gemma.appendingPathComponent("assistant"), cacheDir: cache,
+                                        progress: { ui("Gemma: \($0)", "") })
+            ui("Enhancing prompt", "")
+            let r = try pe.enhance(prompt, onText: { ui("Enhancing prompt", $0) }, shouldCancel: { job.cancelled })
+            pe.release()
+            ui(String(format: "enhanced in %.1fs (%d tokens) — %@", r.seconds, r.tokens, pe.loadReport), r.prompt)
+            return r.prompt
+        } catch {
+            ui("prompt enhancer unavailable: \(error.localizedDescription) — using the prompt as typed", "")
+            return prompt
+        }
+    }
+
     func generate(force: Bool = false) {
         guard !running else { return }
         guard modelsPresent else { note("models missing: copy them to Documents/models"); return }
         if !prepared && !force { prepare(thenGenerate: true); return }
         begin("Generating"); image = nil; savedURL = nil
-        let prompt = self.prompt, size = self.size, seed = self.seed
+        let rawPrompt = self.prompt, size = self.size, seed = self.seed
         let models = modelsDir, runtime = runtimeDir, docsDir = docs
+        let gemma = (enhance && !ProcessInfo.processInfo.arguments.contains("--no-enhance")) ? gemmaDir : nil
+        enhancedPrompt = ""
         _ = AppActivity.shared   // start observing foreground/background on the main thread
         note("generate \(size.width)x\(size.height) seed \(seed) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
         JobRunner.shared.start(title: "Generating image", subtitle: "\(size.width)×\(size.height) on the Neural Engine",
@@ -341,6 +376,18 @@ final class GeneratorModel: ObservableObject {
             // (foreground only).
             opts.gpuAttention = ProcessInfo.processInfo.arguments.contains("--gpu")
             opts.gpuAllowed = { AppActivity.shared.foreground }
+            var prompt = rawPrompt
+            if let gemma {
+                prompt = self?.enhancePrompt(rawPrompt, gemma: gemma, job: job) { stage, text in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if !text.isEmpty { self.enhancedPrompt = text }
+                        if stage != self.stage { self.stage = stage; if !stage.hasPrefix("Enhancing") { self.note(stage) } }
+                    }
+                } ?? rawPrompt
+                Task { @MainActor in self?.note("prompt: \(prompt)") }
+            }
+            if job.cancelled { Task { @MainActor in self?.note("Cancelled"); if let s = self { s.end(job, success: false) } }; return }
             do {
                 let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
                 var lastStage = ""

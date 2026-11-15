@@ -3,6 +3,7 @@
 //   qimg --models <dir> --tokens "prompt"        (print token ids, for checking against the Python tokenizer)
 import Foundation
 import QwenImageCore
+import GemmaPrompt
 
 var args = Array(CommandLine.arguments.dropFirst())
 func opt(_ k: String) -> String? {
@@ -20,7 +21,10 @@ let out = opt("--out") ?? "qimg_\(o.width)x\(o.height)_s\(o.seed).png"
 let crop = opt("--crop") ?? "1620x1080"
 let tokensOnly = flag("--tokens")
 let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly = flag("--hashes")
-let prompt = args.joined(separator: " ")
+// --enhance: rewrite the prompt with Gemma 4 E2B on the ANE first (--enhance-only: print it and exit)
+let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
+let enhanceOnly = flag("--enhance-only"), enhance = flag("--enhance") || enhanceOnly
+var prompt = args.joined(separator: " ")
 do {
     if tokensOnly {
         let cfg = (try? JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
@@ -64,6 +68,23 @@ do {
             r.errors.forEach { print("  \($0)") }
         }
         exit(0)
+    }
+    if enhance {
+        let g = URL(fileURLWithPath: gemmaDir)
+        let t0 = Date()
+        var pe: PromptEnhancer? = try PromptEnhancer(
+            ggufURL: g.appendingPathComponent("gemma-4-e2b/gemma-4-E2B_q4_0-it.gguf"),
+            drafterDir: g.appendingPathComponent("gemma-4-e2b-assistant"),
+            cacheDir: FileManager.default.temporaryDirectory.appendingPathComponent("qimg-gemma"),
+            progress: { FileHandle.standardError.write("gemma: \($0)\n".data(using: .utf8)!) })
+        FileHandle.standardError.write("\(pe!.loadReport) (total \(String(format: "%.1f", Date().timeIntervalSince(t0)))s)\n".data(using: .utf8)!)
+        let r = try pe!.enhance(prompt)
+        FileHandle.standardError.write(String(format: "enhanced in %.1fs (%d prompt tokens, %d new tokens, %.1f tok/s)\n",
+                                              r.seconds, r.promptTokens, r.tokens, Double(r.tokens) / max(r.seconds, 1e-3)).data(using: .utf8)!)
+        print("ENHANCED: \(r.prompt)")
+        prompt = r.prompt
+        pe?.release(); pe = nil
+        if enhanceOnly { exit(0) }
     }
     let runtime = FileManager.default.temporaryDirectory.appendingPathComponent("qimg-runtime")
     let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
