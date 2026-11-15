@@ -31,6 +31,8 @@
 | ANE，最佳化後（純 ANE） | 5.3 s | 51 s |
 | ANE + GPU attention（預設） | 3.6 s | 39 s |
 
+**iPhone 14 Pro Max（A16），720p，app 串流模式：** 純 ANE 每步 8.3–11.6 s，全程 87 s；ANE + GPU（`--gpu`，冷機開始）每步 6.0–10.1 s，全程 73 s。熱機後 GPU 版降到每步 12–14 s（全程 115 s），所以 app 預設純 ANE。和 M4 的圖 PSNR 41.8 dB。
+
 1080p（1632×1088）：純 ANE 22 s/step，ANE + GPU 18.3 s/step（受記憶體頻寬限制）。
 
 ### 10 個瓶頸實驗（`Tools/bench/`，各分支 `exp/*`）
