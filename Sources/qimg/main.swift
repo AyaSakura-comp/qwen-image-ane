@@ -23,7 +23,8 @@ let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly =
 let prompt = args.joined(separator: " ")
 do {
     if tokensOnly {
-        let te = try TextEncoder(dir: models.appendingPathComponent("te_lut8"))
+        let cfg = (try? JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
+        let te = try TextEncoder(dir: models.appendingPathComponent(cfg["te"] as? String ?? "te_lut8"))
         print(te.userTokens(prompt).map(String.init).joined(separator: " "))
         exit(0)
     }
@@ -34,11 +35,13 @@ do {
         for key in ["te", "dit", "vae"] {
             let dir = models.appendingPathComponent(cfg[key] as? String ?? "")
             let murl = dir.appendingPathComponent("manifest.json")
+            guard FileManager.default.fileExists(atPath: murl.path) else { continue }
             var man = (try JSONSerialization.jsonObject(with: Data(contentsOf: murl)) as? [String: Any]) ?? [:]
             var progs = man["programs"] as? [String: Any] ?? [:]
             var n = 0
             for (name, v) in progs {
                 guard var e = v as? [String: Any], let bin = e["bin"] as? String, let mil = e["mil"] as? String else { continue }
+                if e["ane_hashes"] != nil { continue }
                 let milText = try String(contentsOf: dir.appendingPathComponent(mil), encoding: .utf8)
                 let w = try Data(contentsOf: dir.appendingPathComponent(bin), options: .alwaysMapped)
                 e["ane_hashes"] = ANEProgramHashes(mil: milText, weights: w)

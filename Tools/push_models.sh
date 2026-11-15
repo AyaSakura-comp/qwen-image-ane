@@ -10,6 +10,7 @@ DEV=${2:-$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /connec
 BID=dev.ayasakura.qwenimage
 CP="xcrun devicectl device copy to --device $DEV --domain-type appDataContainer --domain-identifier $BID"
 cd "$PACK"
+dot_clean -m "$PACK" 2>/dev/null || true
 read TE DIT VAE < <(python3 -c "import json;c=json.load(open('qimage.json'));print(c['te'],c['dit'],c['vae'])")
 grep -q ane_hashes "$TE/manifest.json" || { echo "run: qimg --models $PACK --hashes  first"; exit 1; }
 $CP --source qimage.json --destination Documents/models/qimage.json >/dev/null

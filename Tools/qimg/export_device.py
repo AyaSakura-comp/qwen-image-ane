@@ -19,11 +19,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import GGUF, TE_GGUF, MODELS, TOKENIZER_JSON, SYS_PROMPT  # noqa: E402
 
 ap = argparse.ArgumentParser()
+ap.add_argument("--dir", default=os.path.join(MODELS, "ane"))
 ap.add_argument("--te", default="te_lut8")
 ap.add_argument("--dit", default="dit_lut8")
 ap.add_argument("--vae", default="vae_lut8")
 a = ap.parse_args()
-A = os.path.join(MODELS, "ane")
+A = a.dir
 
 g = GGUF(TE_GGUF)
 t = g.t["token_embd.weight"]
