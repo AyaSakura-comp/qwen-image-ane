@@ -226,10 +226,14 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
         @try { attrs = ((id(*)(id, SEL))objc_msgSend)(mdl, @selector(modelAttributes)); } @catch (id ex) {}
         NSLog(@"ANE model attributes: %@", attrs);
     }
-    // The compiled program (`data`) in td is aned's cache for this model hash: keep it, but the weight copy is no
-    // longer needed once compiled + loaded (halves the disk footprint; set ANE_RT_KEEP_WEIGHTS to keep it).
-    if (weights && !getenv("ANE_RT_KEEP_WEIGHTS"))
+    // Once compiled + loaded, neither the weight copy nor td/data (a second copy of the compiled program; aned keeps
+    // its own cached copy keyed by the model hash, which later loads -- also from new processes -- use) is needed.
+    // Deleting both halves the disk footprint again (measured: 225 MB -> 109 MB per 109 MB DiT block).
+    // ANE_RT_KEEP_WEIGHTS / ANE_RT_KEEP_DATA keep them.
+    if (!getenv("ANE_RT_KEEP_WEIGHTS"))
         [fm removeItemAtPath:[td stringByAppendingPathComponent:@"weights/weight.bin"] error:nil];
+    if (!getenv("ANE_RT_KEEP_DATA"))
+        [fm removeItemAtPath:[td stringByAppendingPathComponent:@"data"] error:nil];
     p->_compileSeconds = t1 - t0;
     p->_loadSeconds = t2 - t1;
     p->_model = mdl;
