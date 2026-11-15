@@ -51,17 +51,4 @@ step6     7.20 s
 step7     7.20 s
 step8     7.22 s
 total    79.15 s
-phase_attn    24.35 s
-phase_copy     2.52 s
-phase_post    20.50 s
-phase_qkv    10.20 s
-step1     7.24 s
-step2     7.28 s
-step3     7.20 s
-step4     7.23 s
-step5     7.23 s
-step6     7.20 s
-step7     7.20 s
-step8     7.22 s
-total    79.15 s
 latents bit-identical to out/m4_720_phone_latents.f32 (128-chunk phone pack, 9.6-10.5 s/step in that log)
