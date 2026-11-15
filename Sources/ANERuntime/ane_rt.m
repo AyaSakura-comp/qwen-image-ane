@@ -329,6 +329,27 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
         pr.wIn, pr.iIn, pr.wOut, pr.iOut, nil, nil, @(pr.procIndex));
 }
 
+- (id)requestForProcedure:(int)p inputs:(NSArray *)ins outputs:(NSArray *)outs {
+    ANEProc *pr = _procs[p];
+    NSMutableArray *wi = [pr.wIn mutableCopy], *wo = [pr.wOut mutableCopy];
+    for (NSUInteger i = 0; i < ins.count; i++)
+        if (ins[i] != (id)[NSNull null])
+            wi[i] = ((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), (__bridge IOSurfaceRef)ins[i]);
+    for (NSUInteger i = 0; i < outs.count; i++)
+        if (outs[i] != (id)[NSNull null])
+            wo[i] = ((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), (__bridge IOSurfaceRef)outs[i]);
+    return ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
+        @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+        wi, pr.iIn, wo, pr.iOut, nil, nil, @(pr.procIndex));
+}
+
+- (BOOL)evalRequest:(id)req error:(NSError **)error {
+    NSError *e = nil;
+    BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(_model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, req, &e);
+    if (!ok && error) *error = e;
+    return ok;
+}
+
 - (BOOL)eval:(int)pi error:(NSError **)error {
     NSError *e = nil;
     BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(_model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, _procs[pi].request, &e);

@@ -20,7 +20,8 @@ let package = Package(
             name: "QwenImageCore",
             dependencies: ["ANERuntime"],
             path: "Sources/QwenImageCore",
-            linkerSettings: [.linkedFramework("Accelerate")]
+            linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("Metal"),
+                             .linkedFramework("MetalPerformanceShaders"), .linkedFramework("MetalPerformanceShadersGraph")]
         ),
         .executableTarget(
             name: "qimg",
