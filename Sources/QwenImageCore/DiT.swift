@@ -78,6 +78,8 @@ public struct DiTTimings {
     public var phase: [String: Double] = [:]
 }
 let QIMG_PROFILE = ProcessInfo.processInfo.environment["QIMG_PROFILE"] != nil
+/// QIMG_SYNC=1: one synchronous eval at a time (the pre-pipelining image-block path, for A/B checks).
+let QIMG_SYNC = ProcessInfo.processInfo.environment["QIMG_SYNC"] != nil
 @inline(__always) func tick() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 
 /// Qwen-Image-2.1 DiT on the ANE: 32 block programs (p0_qkv / p1_post), txt_in / img_in / final, shared attention.
@@ -147,7 +149,10 @@ public final class DiTRunner {
 
     /// One block over all rows of x (chunks of C). K/V of the first kvRows rows go to keys/values from row k0.
     func layer(_ p: Program, x: inout [Float16], cos: [Float16], sin: [Float16], attn: Program, k0: Int, kvRows: Int,
-               mask: [Float16]?, maskCols: Int) throws {
+               mask: [Float16]?, maskCols: Int, forceSync: Bool = false) throws {
+        if mask == nil && !QIMG_SYNC && !forceSync {
+            return try layerPipelined(p, x: &x, cos: cos, sin: sin, attn: attn, k0: k0, kvRows: kvRows)
+        }
         let n = x.count / (C * H)
         let KT = attn["p0_attn", "b_k"], VT = attn["p0_attn", "c_v"]
         precondition(KT.contiguous && VT.contiguous)
@@ -181,7 +186,7 @@ public final class DiTRunner {
             try attn.eval("p0_attn")
             t0 = tick(); ta += t0 - t1
             x.withUnsafeBufferPointer { p["p1_post", "a_x"].write($0.baseAddress! + c * C * H) }
-            p["p1_post", "b_o"].write(attn["p0_attn", "o_o"].f16)
+            if p["p1_post", "b_o"].base != attn["p0_attn", "o_o"].base { p["p1_post", "b_o"].write(attn["p0_attn", "o_o"].f16) }
             t1 = tick(); tc += t1 - t0
             try p.eval("p1_post")
             t0 = tick(); tp += t0 - t1
@@ -190,6 +195,91 @@ public final class DiTRunner {
         }
         if QIMG_PROFILE && mask == nil {
             for (k, v) in [("qkv", tq), ("attn", ta), ("post", tp), ("copy", tc)] { timings.phase[k, default: 0] += Double(v) / 1e9 }
+        }
+    }
+
+    /// Copies of the block / attention procedures for the pipelined layer: p0_qkv double-buffered, attention and
+    /// p1_post triple-buffered (pool surfaces, shared by all blocks, ~12 MB). p1_post copy k reads attention copy k's
+    /// output surface directly when the layouts match. Returns true when that zero-copy hand-over is in place.
+    func preparePipeline(_ p: Program, attn: Program) -> Bool {
+        for k in 1...2 { attn.cloneProc("p0_attn", as: "p0_attn#\(k)", pool: pool, suffix: "#\(k)", shared: ["b_k", "c_v"]) }
+        if !p.hasProc("p0_qkv#1") {
+            p.cloneProc("p0_qkv", as: "p0_qkv#1", pool: pool, suffix: "#1", shared: ["f_s1"])
+            p.alias("p1_post", "b_o", to: "o_o", pool: pool)
+            for k in 1...2 {
+                p.cloneProc("p1_post", as: "p1_post#\(k)", pool: pool, suffix: "#\(k)", shared: ["g_g1", "h_s2", "i_g2"], alias: ["b_o": "o_o"])
+            }
+        }
+        return (0..<3).allSatisfy { k in
+            let sfx = k == 0 ? "" : "#\(k)"
+            return p["p1_post" + sfx, "b_o"].base == attn["p0_attn" + sfx, "o_o"].base
+        }
+    }
+
+    /// layer() with asynchronous submission: the ANE always has the next independent request queued while the CPU
+    /// copies the previous chunk's outputs, so neither the per-eval dispatch latency (~0.2 ms) nor the copies leave it
+    /// idle. Hazards are fenced on the host: a request is queued only after every request it reads from (RAW) or
+    /// whose inputs it overwrites (WAR) has completed. Bit-identical to layer() (same programs, same inputs).
+    /// ANE order: Q0 Q1 ... Q(n-1) | A0 A1 P0 A2 P1 A3 P2 ... (Q = p0_qkv, A = attention, P = p1_post).
+    func layerPipelined(_ p: Program, x: inout [Float16], cos: [Float16], sin: [Float16], attn: Program, k0: Int, kvRows: Int) throws {
+        let n = x.count / (C * H)
+        let zeroCopy = preparePipeline(p, attn: attn)
+        let KT = attn["p0_attn", "b_k"], VT = attn["p0_attn", "c_v"]
+        precondition(KT.contiguous && VT.contiguous)
+        let T = KT.spec.shape[2]
+        var qs = [Float16](repeating: 0, count: n * NH * C * HD)
+        let Q = ["p0_qkv", "p0_qkv#1"], A = ["p0_attn", "p0_attn#1", "p0_attn#2"], P = ["p1_post", "p1_post#1", "p1_post#2"]
+        let t0 = tick()
+        // phase 1: Q(c) queued while the CPU stores K/V/q of chunk c-1
+        func consumeQKV(_ c: Int) {
+            let q = Q[c & 1]
+            let qkvK = p[q, "o0_k"], qkvV = p[q, "o1_v"], qkvQ = p[q, "o2_q"]
+            let nr = min(C, kvRows - c * C)
+            if nr > 0 {
+                for h in 0..<NH {
+                    memcpy(KT.f16 + (h * T + k0 + c * C) * HD, qkvK.f16 + h * C * HD, nr * HD * 2)
+                    memcpy(VT.f16 + (h * T + k0 + c * C) * HD, qkvV.f16 + h * C * HD, nr * HD * 2)
+                }
+            }
+            qs.withUnsafeMutableBufferPointer { qkvQ.read($0.baseAddress! + c * NH * C * HD) }
+        }
+        for c in 0..<n {
+            let q = Q[c & 1]
+            x.withUnsafeBufferPointer { p[q, "a_x"].write($0.baseAddress! + c * C * H) }
+            cos.withUnsafeBufferPointer { p[q, "d_cos"].write($0.baseAddress! + c * C * HD) }
+            sin.withUnsafeBufferPointer { p[q, "e_sin"].write($0.baseAddress! + c * C * HD) }
+            try p.submit(q)
+            if c > 0 { try p.wait(Q[(c - 1) & 1]); consumeQKV(c - 1) }
+        }
+        try p.wait(Q[(n - 1) & 1]); consumeQKV(n - 1)
+        let t1 = tick()
+        // phase 2: attention two chunks ahead, p1_post(c) queued once attention(c) is done
+        func submitA(_ c: Int) throws {
+            qs.withUnsafeBufferPointer { attn[A[c % 3], "a_q"].write($0.baseAddress! + c * NH * C * HD) }
+            try attn.submit(A[c % 3])
+        }
+        try submitA(0)
+        if n > 1 { try submitA(1) }
+        for c in 0..<n {
+            let a = A[c % 3], pp = P[c % 3]
+            try attn.wait(a)                                    // RAW: post(c) reads attention(c)
+            x.withUnsafeBufferPointer { p[pp, "a_x"].write($0.baseAddress! + c * C * H) }
+            if !zeroCopy { p[pp, "b_o"].write(attn[a, "o_o"].f16) }
+            try p.submit(pp)
+            if c > 0 {                                          // WAR: attention(c+2) overwrites post(c-1)'s input
+                let pj = P[(c - 1) % 3]
+                try p.wait(pj)
+                x.withUnsafeMutableBufferPointer { p[pj, "o_x"].read($0.baseAddress! + (c - 1) * C * H) }
+            }
+            if c + 2 < n { try submitA(c + 2) }
+        }
+        let pl = P[(n - 1) % 3]
+        try p.wait(pl)
+        x.withUnsafeMutableBufferPointer { p[pl, "o_x"].read($0.baseAddress! + (n - 1) * C * H) }
+        if QIMG_PROFILE {
+            let t2 = tick()
+            timings.phase["pipe_qkv", default: 0] += Double(t1 - t0) / 1e9
+            timings.phase["pipe_attn_post", default: 0] += Double(t2 - t1) / 1e9
         }
     }
 
@@ -255,7 +345,17 @@ public final class DiTRunner {
                     txtKV[b].0.withUnsafeBufferPointer { _ = memcpy(KT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
                     txtKV[b].1.withUnsafeBufferPointer { _ = memcpy(VT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
                 }
-                try layer(p, x: &x, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0)
+                if i == 0 && b == 0 && ProcessInfo.processInfo.environment["QIMG_PIPE_CHECK"] != nil && !QIMG_SYNC {
+                    // one-time self-check: the pipelined block must reproduce the synchronous one bit for bit
+                    var xr = x
+                    try layer(p, x: &xr, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0, forceSync: true)
+                    try layer(p, x: &x, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0)
+                    var diff = 0, mx: Float = 0
+                    for j in 0..<x.count where x[j].bitPattern != xr[j].bitPattern { diff += 1; mx = max(mx, abs(Float(x[j]) - Float(xr[j]))) }
+                    print("pipeline check (step 1, block 0): \(diff) of \(x.count) values differ, max |d| \(mx)")
+                } else {
+                    try layer(p, x: &x, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0)
+                }
                 blocks.done(b)
                 progress?("step \(i + 1)/\(nsteps)", (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps))
             }

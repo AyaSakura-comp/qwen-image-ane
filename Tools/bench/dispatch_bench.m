@@ -231,18 +231,21 @@ static double runBlock(ANEProgram *b, ANEProgram *a, int mode, int n, int T, int
     memcpy(x, x0, (size_t)n * C_ * H_ * 2);
     _Float16 *qs = malloc((size_t)n * NH_ * C_ * HD_ * 2);
     // procedure indices: qkv[2], attn[2], post[2]
-    static int Q[2], A[2], P[2], setup = -1;
+    static int Q[2], A[3], P[3], setup = -1;
     if (setup < 0) {
         Q[0] = 0; P[0] = 1; A[0] = 0;
-        Q[1] = [b cloneProcedure:0]; P[1] = [b cloneProcedure:1]; A[1] = [a cloneProcedure:0];
-        // the second attention copy shares K/V with the first
-        [a bindSurface:[a inputSurface:1 procedure:0] isOutput:NO index:1 procedure:A[1]];
-        [a bindSurface:[a inputSurface:2 procedure:0] isOutput:NO index:2 procedure:A[1]];
+        Q[1] = [b cloneProcedure:0];
+        [b bindSurface:[b inputSurface:3 procedure:0] isOutput:NO index:3 procedure:Q[1]];  // shared modulation
+        for (int k = 1; k < 3; k++) {
+            P[k] = [b cloneProcedure:1]; A[k] = [a cloneProcedure:0];
+            for (int i = 2; i < 5; i++) [b bindSurface:[b inputSurface:i procedure:1] isOutput:NO index:i procedure:P[k]];
+            [a bindSurface:[a inputSurface:1 procedure:0] isOutput:NO index:1 procedure:A[k]];  // shared K/V
+            [a bindSurface:[a inputSurface:2 procedure:0] isOutput:NO index:2 procedure:A[k]];
+        }
         setup = 0;
     }
-    if (mode >= 1 && setup == 0) {
-        NSLog(@"o_o layout %@\nb_o layout %@", [a outputLayout:0 procedure:0], [b inputLayout:1 procedure:1]);
-        for (int i = 0; i < 2; i++) [b bindSurface:[a outputSurface:0 procedure:A[i]] isOutput:NO index:1 procedure:P[i]];
+    if (mode >= 1 && setup == 0) {  // p1_post copy k reads attention copy k's output surface (same layout)
+        for (int k = 0; k < 3; k++) [b bindSurface:[a outputSurface:0 procedure:A[k]] isOutput:NO index:1 procedure:P[k]];
         setup = 1;
     }
     _Float16 *KT = [a inputPtr:1 procedure:0], *VT = [a inputPtr:2 procedure:0];
@@ -293,21 +296,56 @@ static double runBlock(ANEProgram *b, ANEProgram *a, int mode, int n, int T, int
         }
         if (![b wait:Q[(n - 1) & 1] error:&e]) return -1;
         consumeQKV(n - 1);
-        // phase 2: attn(c) and post(c) queued back-to-back (post reads attn's output surface directly)
+        if (mode == 2) {
+        // phase 2: attn(c) and post(c) queued back-to-back (post reads attn's output surface directly) - UNSAFE:
+        // the ANE starts reading the next request's inputs before the previous request has finished writing.
         for (int c = 0; c < n; c++) {
-            int i = c & 1;
+            int i = c % 3;
             memcpy([a inputPtr:0 procedure:A[i]], qs + (size_t)c * NH_ * C_ * HD_, qsz);
             memcpy([b inputPtr:0 procedure:P[i]], x + (size_t)c * C_ * H_, xs);
             if (![a submit:A[i] error:&e] || ![b submit:P[i] error:&e]) { NSLog(@"%@", e); return -1; }
             if (c > 0) {
-                int j = (c - 1) & 1;
+                int j = (c - 1) % 3;
                 if (![a wait:A[j] error:&e] || ![b wait:P[j] error:&e]) { NSLog(@"%@", e); return -1; }
                 memcpy(x + (size_t)(c - 1) * C_ * H_, [b outputPtr:0 procedure:P[j]], xs);
             }
         }
-        int j = (n - 1) & 1;
+        int j = (n - 1) % 3;
         if (![a wait:A[j] error:&e] || ![b wait:P[j] error:&e]) return -1;
         memcpy(x + (size_t)(n - 1) * C_ * H_, [b outputPtr:0 procedure:P[j]], xs);
+        } else if (mode == 3) {
+            // phase 2 synchronous (zero-copy b_o)
+            for (int c = 0; c < n; c++) {
+                memcpy([a inputPtr:0 procedure:A[0]], qs + (size_t)c * NH_ * C_ * HD_, qsz);
+                if (![a eval:A[0] error:&e]) return -1;
+                memcpy([b inputPtr:0 procedure:P[0]], x + (size_t)c * C_ * H_, xs);
+                if (![b eval:P[0] error:&e]) return -1;
+                memcpy(x + (size_t)c * C_ * H_, [b outputPtr:0 procedure:P[0]], xs);
+            }
+        } else {
+            // phase 2 host-fenced pipeline: a request is submitted only after every request it reads from (RAW) or
+            // whose inputs it overwrites (WAR) has completed, while one independent request is always queued ahead.
+            // Order on the ANE: A0 A1 P0 A2 P1 A3 P2 ...  (attention / post copies triple-buffered).
+            #define SUBMIT_A(c) do { int _i = (c) % 3; memcpy([a inputPtr:0 procedure:A[_i]], qs + (size_t)(c) * NH_ * C_ * HD_, qsz); \
+                if (![a submit:A[_i] error:&e]) { NSLog(@"%@", e); return -1; } } while (0)
+            SUBMIT_A(0);
+            if (n > 1) SUBMIT_A(1);
+            for (int c = 0; c < n; c++) {
+                int i = c % 3;
+                if (![a wait:A[i] error:&e]) return -1;                       // RAW: post(c) reads attn(c)
+                memcpy([b inputPtr:0 procedure:P[i]], x + (size_t)c * C_ * H_, xs);
+                if (![b submit:P[i] error:&e]) return -1;
+                if (c > 0) {
+                    int j = (c - 1) % 3;
+                    if (![b wait:P[j] error:&e]) return -1;                   // WAR: attn(c+2) overwrites post(c-1)'s b_o
+                    memcpy(x + (size_t)(c - 1) * C_ * H_, [b outputPtr:0 procedure:P[j]], xs);
+                }
+                if (c + 2 < n) SUBMIT_A(c + 2);
+            }
+            int j = (n - 1) % 3;
+            if (![b wait:P[j] error:&e]) return -1;
+            memcpy(x + (size_t)(n - 1) * C_ * H_, [b outputPtr:0 procedure:P[j]], xs);
+        }
     }
     double t = now_us() - t0;
     free(qs);
@@ -349,19 +387,25 @@ static void pipeBench(NSString *pack, int reps) {
     for (int h = 0; h < NH_; h++) for (int r = 0; r < k0; r++) for (int d = 0; d < HD_; d++) {
         KT[((size_t)h * T + r) * HD_ + d] = (_Float16)(drand48() * 2 - 1); VT[((size_t)h * T + r) * HD_ + d] = (_Float16)(drand48() * 2 - 1);
     }
-    const char *names[] = {"sync (engine today)", "sync + zero-copy b_o", "pipelined async"};
-    double best[3] = {1e9, 1e9, 1e9};
+    const char *names[] = {"sync (engine today)", "sync + zero-copy b_o", "pipelined, attn+post b2b", "pipelined qkv only",
+                           "pipelined, host-fenced"};
+    double best[5] = {1e9, 1e9, 1e9, 1e9, 1e9}, all[5][64]; int na = 0;
     BOOL ok = YES;
     runBlock(b, a, 0, n, T, k0, kvRows, x0, cb, sb, ref, &ok);  // warm-up + reference
     for (int r = 0; r < reps; r++) {
-        for (int m = 0; m < 3; m++) {
+        for (int m = 0; m < 5; m++) {
             double t = runBlock(b, a, m, n, T, k0, kvRows, x0, cb, sb, y, &ok);
             if (t > 0 && t < best[m]) best[m] = t;
+            if (r < 64) all[m][r] = t;
             if (r == reps - 1 || r == 0) { char tg[64]; snprintf(tg, 64, "%s r%d", names[m], r); compare(tg, ref, y, nx); }
         }
     }
-    for (int m = 0; m < 3; m++)
-        printf("  %-28s %8.1f ms/block  -> x32 = %.3f s/step  (%+.1f ms/block vs sync)\n", names[m], best[m], best[m] * 32 / 1e3, best[m] - best[0]);
+    na = reps < 64 ? reps : 64;
+    double med[5];
+    for (int m = 0; m < 5; m++) { qsort(all[m], na, sizeof(double), cmpd); med[m] = all[m][na / 2]; }
+    for (int m = 0; m < 5; m++)
+        printf("  %-28s min %7.1f  med %7.1f ms/block -> x32 = %.3f s/step (min %+.1f / med %+.1f ms/block vs sync)\n",
+               names[m], best[m], med[m], med[m] * 32 / 1e3, best[m] - best[0], med[m] - med[0]);
 }
 
 int main(int argc, char **argv) {

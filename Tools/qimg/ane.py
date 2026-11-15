@@ -24,6 +24,8 @@ _lib.qa_surface_new.restype = C.c_void_p
 _lib.qa_surface_new.argtypes = [C.c_uint64, C.POINTER(C.c_void_p)]
 _lib.qa_surface_free.argtypes = [C.c_void_p]
 _lib.qa_bind.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_void_p]
+for _f in ("qa_submit", "qa_wait", "qa_clone"):
+    getattr(_lib, _f).argtypes = [C.c_void_p, C.c_int]
 
 
 class SurfacePool:
@@ -135,6 +137,28 @@ class Program:
     def eval(self, proc):
         if _lib.qa_eval(self.h, self.pidx[proc]) != 0:
             raise RuntimeError(f"eval failed: {self.entry['name']}/{proc}")
+
+    def submit(self, proc):
+        """Queue proc on the ANE and return at once (never queue a request reading/overwriting surfaces of a pending one)."""
+        if _lib.qa_submit(self.h, self.pidx[proc]) != 0:
+            raise RuntimeError(f"submit failed: {self.entry['name']}/{proc}")
+
+    def wait(self, proc):
+        if _lib.qa_wait(self.h, self.pidx[proc]) != 0:
+            raise RuntimeError(f"async eval failed: {self.entry['name']}/{proc}")
+
+    def clone(self, proc, name):
+        """Copy of procedure proc with fresh surfaces (double buffering); bind shared slots afterwards."""
+        src = self.pidx[proc]
+        i = _lib.qa_clone(self.h, src)
+        self.pidx[name] = i
+        p = next(q for q in self.entry["procs"] if q["name"] == proc)
+        for io, key in ((0, "inputs"), (1, "outputs")):
+            for j, (n, s) in enumerate(p[key]):
+                ptr = _lib.qa_out(self.h, i, j) if io else _lib.qa_in(self.h, i, j)
+                self.slots[(name, n)] = (i, io, j, s)
+                self.views[(name, n)] = self._view(ptr, i, io, j, s, f"{self.entry['name']}/{name}/{n}")
+        return i
 
     def close(self):
         if self.h:
