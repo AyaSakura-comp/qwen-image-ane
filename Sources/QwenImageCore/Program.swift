@@ -74,18 +74,31 @@ public final class Program {
         self.entry = entry
         let t0 = Date()
         let mil = try String(contentsOf: dir.appendingPathComponent(entry.mil), encoding: .utf8)
-        var weights: Data? = nil
-        if let b = entry.bin {
-            weights = try Data(contentsOf: dir.appendingPathComponent(b), options: .alwaysMapped)
-        }
         let procs: [[String: [NSNumber]]] = entry.procs.map { p in
             ["in": p.inputs.map { NSNumber(value: $0.bytes) }, "out": p.outputs.map { NSNumber(value: $0.bytes) }]
         }
-        do {
-            prog = try ANEProgram.compileMIL(mil, weights: weights, procedures: procs)
-        } catch {
-            throw QIError.ane("\(entry.name): \(error.localizedDescription)")
+        let binURL = entry.bin.map { dir.appendingPathComponent($0) }
+        var loaded: ANEProgram? = nil
+        // 1) precompiled: load by hash (no weight file read, no hashing, no compile)
+        if let h = entry.hashes, entry.bin != nil {
+            loaded = try? ANEProgram.compileMIL(mil, weights: nil, hashes: h, procedures: procs)
         }
+        // 2) otherwise compile from the weights (one time; Prepare does this for every program)
+        if loaded == nil {
+            var weights: Data? = nil
+            if let u = binURL {
+                guard FileManager.default.fileExists(atPath: u.path) else {
+                    throw QIError.ane("\(entry.name): not compiled on this device and its weights were removed — re-push the models")
+                }
+                weights = try Data(contentsOf: u, options: .alwaysMapped)
+            }
+            do {
+                loaded = try ANEProgram.compileMIL(mil, weights: weights, procedures: procs)
+            } catch {
+                throw QIError.ane("\(entry.name): \(error.localizedDescription)")
+            }
+        }
+        prog = loaded!
         loadedFromCache = prog.loadedFromCache
         for (i, p) in entry.procs.enumerated() {
             procIndex[p.name] = Int32(i)

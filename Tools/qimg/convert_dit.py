@@ -79,10 +79,20 @@ POST_IN = lambda C: [("a_x", [1, C, H]), ("b_o", [1, C, H]), ("g_g1", [1, 1, H])
 POST_OUT = lambda C: [("o_x", [1, C, H])]  # noqa: E731
 
 
-def build_block(g, b, C, bits, group, outdir, keep_deq=False):
+def build_block(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
     W = Weights(bits, group)
     p = f"{PX}transformer_blocks.{b}."
     deq = {}
+    if quant:  # GPTQ-LUT indices/palettes (already in the converted row order)
+        z = np.load(os.path.join(quant, f"blk{b:02d}.npz"))
+        for nm in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+            W.lut_pre(nm, z[nm + "_idx"].tobytes(), z[nm + "_lut"], z[nm + "_shape"], bits, group)
+        W.fp16("nq", g.get(p + "attn.norm_q.weight")[HEAD_PERM] / math.sqrt(HD))
+        W.fp16("nk", g.get(p + "attn.norm_k.weight")[HEAD_PERM])
+        f0 = Fn("p0_qkv", QKV_IN(C), W); qkv_fn(f0, C)
+        f1 = Fn("p1_post", POST_IN(C), W); post_fn(f1, C)
+        return save_program(outdir, f"dit_b{b:02d}", [f0, f1], W,
+                            [proc(f0, QKV_IN(C), QKV_OUT(C)), proc(f1, POST_IN(C), POST_OUT(C))]), None
     deq["wq"] = W.lut("wq", g.get(p + "attn.to_q.weight")[ROW_PERM])
     deq["wk"] = W.lut("wk", g.get(p + "attn.to_k.weight")[ROW_PERM])
     deq["wv"] = W.lut("wv", g.get(p + "attn.to_v.weight"))
@@ -178,6 +188,7 @@ if __name__ == "__main__":
     ap.add_argument("--chunk", type=int, default=128)
     ap.add_argument("--blocks", default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--quant", default=None, help="GPTQ-LUT dir (models/quant/dit_gptqN) instead of plain k-means")
     a = ap.parse_args()
     sizes = [int(s) for s in a.sizes.split(",")]
     out = a.out or os.path.join(MODELS, "ane", f"dit_lut{a.bits}")
@@ -200,7 +211,7 @@ if __name__ == "__main__":
     blocks = range(NL) if a.blocks is None else [int(x) for x in a.blocks.split(",")]
     for b in blocks:
         t0 = time.time()
-        e, _ = build_block(g, b, a.chunk, a.bits, a.group, out)
+        e, _ = build_block(g, b, a.chunk, a.bits, a.group, out, quant=a.quant)
         man["programs"][e["name"]] = e
         json.dump(man, open(mpath, "w"), indent=1)
         print(f"block {b}: {e['weight_bytes'] / 1e6:.0f} MB in {time.time() - t0:.1f}s", flush=True)

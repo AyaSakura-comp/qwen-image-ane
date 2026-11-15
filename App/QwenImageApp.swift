@@ -6,10 +6,11 @@ import UIKit
 @main
 struct QwenImageApp: App {
     @StateObject private var model = GeneratorModel()
+    init() { JobRunner.shared.register() }
     var body: some Scene {
         WindowGroup {
             ContentView().environmentObject(model)
-                .task { model.handleLaunchArguments() }
+                .task { model.onLaunch() }
         }
     }
 }
@@ -34,18 +35,25 @@ final class GeneratorModel: ObservableObject {
     @Published var size = SizePreset.all[0]
     @Published var seed: UInt64 = 42
     @Published var running = false
+    @Published var jobTitle = ""
     @Published var stage = ""
     @Published var fraction = 0.0
     @Published var elapsed = 0.0
+    @Published var background = false
     @Published var image: UIImage?
     @Published var log: [String] = []
     @Published var savedURL: URL?
+    @Published var cacheLine = "ANE programs: not checked"
+    @Published var prepared = false
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     var modelsDir: URL { docs.appendingPathComponent("models") }
+    var runtimeDir: URL { FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("runtime") }
     var modelsPresent: Bool { FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("qimage.json").path) }
     private var timer: Timer?
     private var started = Date()
+    private var currentJob: BackgroundJob?
+    private var exitAfter = false
 
     func note(_ s: String) {
         log.append(s)
@@ -56,7 +64,13 @@ final class GeneratorModel: ObservableObject {
         else { try? line.data(using: .utf8)!.write(to: url) }
     }
 
-    func handleLaunchArguments() {
+    func onLaunch() {
+        if modelsPresent, let p = try? ANEPreparer(modelsDir: modelsDir), let r = p.lastReport {
+            prepared = r.failed == 0
+            cacheLine = "Prepared \(r.total) programs (\(r.compiled) compiled, \(r.cached) cached) on \(r.date.formatted(date: .abbreviated, time: .shortened))"
+        } else if modelsPresent {
+            cacheLine = "ANE programs not prepared yet (one-time precompile)"
+        }
         let a = ProcessInfo.processInfo.arguments
         if let i = a.firstIndex(of: "--size"), i + 1 < a.count {
             let wh = a[i + 1].split(separator: "x").compactMap { Int($0) }
@@ -64,30 +78,127 @@ final class GeneratorModel: ObservableObject {
         }
         if let i = a.firstIndex(of: "--seed"), i + 1 < a.count, let s = UInt64(a[i + 1]) { seed = s }
         if let i = a.firstIndex(of: "--prompt"), i + 1 < a.count { prompt = a[i + 1] }
-        if a.contains("--auto-generate") { generate(exitAfter: a.contains("--exit-after")) }
+        exitAfter = a.contains("--exit-after")
+        note("launch: \(storageLine())")
+        if a.contains("--diag") || a.contains("--status") { checkCache() }
+        else if a.contains("--prepare") { prepare(thenGenerate: a.contains("--auto-generate")) }
+        else if a.contains("--auto-generate") { generate() }
+        else { checkCache(exitWhenDone: false) }
     }
 
-    func generate(exitAfter: Bool = false) {
-        guard !running else { return }
-        guard modelsPresent else { note("models missing: copy them to Documents/models"); return }
-        running = true; image = nil; savedURL = nil; fraction = 0; stage = "Starting"
-        started = Date()
+    func storageLine() -> String {
+        let v = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+                                                   .volumeAvailableCapacityForOpportunisticUsageKey, .volumeTotalCapacityKey])
+        func gb(_ x: Int64?) -> String { String(format: "%.1f GB", Double(x ?? 0) / 1e9) }
+        return "storage free \(gb(v?.volumeAvailableCapacity.map(Int64.init))) (important \(gb(v?.volumeAvailableCapacityForImportantUsage)), opportunistic \(gb(v?.volumeAvailableCapacityForOpportunisticUsage))) of \(gb(v?.volumeTotalCapacity.map(Int64.init)))"
+    }
+
+    // MARK: - jobs
+
+    private func begin(_ title: String) {
+        running = true; jobTitle = title; fraction = 0; stage = "Starting"; started = Date()
         UIApplication.shared.isIdleTimerDisabled = true
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in if let s = self { s.elapsed = Date().timeIntervalSince(s.started) } }
         }
+    }
+
+    private func end(_ job: BackgroundJob, success: Bool, last: Bool = true) {
+        job.finish(success: success)
+        currentJob = nil
+        guard last else { return }
+        running = false
+        timer?.invalidate(); timer = nil
+        elapsed = Date().timeIntervalSince(started)
+        UIApplication.shared.isIdleTimerDisabled = false
+        if exitAfter { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) } }
+    }
+
+    func cancel() { currentJob?.cancelled = true; note("cancel requested") }
+
+    /// Fast cache check by the precomputed hashes (no weight files read).
+    func checkCache(exitWhenDone: Bool = true) {
+        guard modelsPresent, !running else { return }
+        cacheLine = "Checking ANE cache…"
+        let dir = modelsDir
+        JobRunner.thread { [weak self] in
+            let t0 = Date()
+            let prep = try? ANEPreparer(modelsDir: dir)
+            let r = prep?.status()
+            let missing = prep?.missing().count ?? 0
+            Task { @MainActor in
+                guard let self, let r else { return }
+                self.prepared = r.cached == r.total
+                self.cacheLine = r.cached == r.total ? "Precompiled: \(r.total)/\(r.total) ANE programs ready (load only)"
+                    : missing > 0 ? "\(r.cached)/\(r.total) compiled; \(missing) were purged by iOS — re-push their weights from the Mac"
+                    : "\(r.cached)/\(r.total) compiled — run Prepare once"
+                self.note(String(format: "QIMG_CACHE %d/%d compiled, %d need re-push (checked in %.1fs)", r.cached, r.total, missing, Date().timeIntervalSince(t0)))
+                if self.exitAfter && exitWhenDone { exit(0) }
+            }
+        }
+    }
+
+    /// One-time precompile of every ANE program into aned's cache (later runs only load them).
+    func prepare(thenGenerate: Bool = false) {
+        guard !running, modelsPresent else { return }
+        begin("Preparing ANE programs")
+        let dir = modelsDir
+        JobRunner.shared.start(title: "Preparing Neural Engine", subtitle: "Compiling programs (one time)",
+                               onMode: { bg in Task { @MainActor in self.background = bg } }) { [weak self] job in
+            Task { @MainActor in self?.currentJob = job }
+            do {
+                let prep = try ANEPreparer(modelsDir: dir)
+                var lastName = ""
+                let r = try prep.prepare(deleteWeights: true, shouldCancel: { job.cancelled }) { i, n, name in
+                    let f = Double(i) / Double(max(n, 1))
+                    job.report(title: "Preparing Neural Engine", stage: "\(i)/\(n) \(name)", fraction: f)
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.stage = "\(i)/\(n) \(name)"; self.fraction = f
+                        if name != lastName, i % 8 == 0 || i == n { lastName = name; self.note(String(format: "prepare %d/%d (t=%.0fs)", i, n, Date().timeIntervalSince(self.started))) }
+                    }
+                }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.prepared = r.failed == 0
+                    self.cacheLine = "Prepared \(r.total) programs (\(r.compiled) compiled, \(r.cached) cached)"
+                    self.note(String(format: "QIMG_PREPARED total=%d compiled=%d cached=%d failed=%d freed=%.1fGB in %.0fs %@", r.total, r.compiled, r.cached, r.failed, Double(r.freedBytes) / 1e9, r.seconds, r.errors.prefix(3).joined(separator: "; ")))
+                    self.note("after prepare: \(self.storageLine())")
+                    self.end(job, success: r.failed == 0, last: !thenGenerate)
+                    // generate even if some programs failed: missing ones are compiled on the fly
+                    if thenGenerate { self.running = false; self.generate(force: true) }
+                }
+            } catch {
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.note("ERROR prepare: \(error.localizedDescription)")
+                    self.end(job, success: false)
+                }
+            }
+        }
+    }
+
+    func generate(force: Bool = false) {
+        guard !running else { return }
+        guard modelsPresent else { note("models missing: copy them to Documents/models"); return }
+        if !prepared && !force { prepare(thenGenerate: true); return }
+        begin("Generating"); image = nil; savedURL = nil
         let prompt = self.prompt, size = self.size, seed = self.seed
-        let models = modelsDir
-        let runtime = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("runtime")
+        let models = modelsDir, runtime = runtimeDir
         note("generate \(size.width)x\(size.height) seed \(seed) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
-        let thread = Thread { [weak self] in
+        JobRunner.shared.start(title: "Generating image", subtitle: "\(size.width)×\(size.height) on the Neural Engine",
+                               onMode: { bg in Task { @MainActor in self.background = bg; self.note(bg ? "running as a background task" : "running in the foreground") } }) { [weak self] job in
+            Task { @MainActor in self?.currentJob = job }
             var opts = QwenImagePipeline.Options()
             opts.width = size.width; opts.height = size.height; opts.seed = seed
             opts.resident = false; opts.prefetch = 2
+            opts.shouldCancel = { job.cancelled }
             do {
                 let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
                 var lastStage = ""
                 let r = try pipe.generate(prompt: prompt, options: opts) { s, f in
+                    job.report(title: "Generating image", stage: s, fraction: f)
                     Task { @MainActor in
                         guard let self else { return }
                         self.stage = s; self.fraction = f
@@ -95,9 +206,9 @@ final class GeneratorModel: ObservableObject {
                     }
                 }
                 let cg = makeImage(r.rgba, width: r.width, height: r.height)
-                let url = models.deletingLastPathComponent().appendingPathComponent("outputs", isDirectory: true)
-                try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                let file = url.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
+                let outDir = models.deletingLastPathComponent().appendingPathComponent("outputs", isDirectory: true)
+                try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
                 if let cg { try? writePNG(cg, to: file) }
                 let t = r.timings.sorted { $0.key < $1.key }.map { String(format: "%@ %.1fs", $0.key, $0.value) }.joined(separator: ", ")
                 Task { @MainActor in
@@ -105,27 +216,16 @@ final class GeneratorModel: ObservableObject {
                     if let cg { self.image = UIImage(cgImage: cg) }
                     self.savedURL = file
                     self.note("QIMG_STATUS done \(r.width)x\(r.height) in \(String(format: "%.1f", r.timings["total"] ?? 0))s (\(r.promptTokens) tokens): \(t)")
-                    self.finish(exitAfter: exitAfter)
+                    self.end(job, success: true)
                 }
             } catch {
                 Task { @MainActor in
                     guard let self else { return }
                     self.note("ERROR \(error.localizedDescription)")
-                    self.finish(exitAfter: exitAfter)
+                    self.end(job, success: false)
                 }
             }
         }
-        thread.stackSize = 16 << 20
-        thread.qualityOfService = .userInitiated
-        thread.start()
-    }
-
-    private func finish(exitAfter: Bool) {
-        running = false
-        timer?.invalidate(); timer = nil
-        elapsed = Date().timeIntervalSince(started)
-        UIApplication.shared.isIdleTimerDisabled = false
-        if exitAfter { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) } }
     }
 
     func saveToPhotos() {

@@ -63,6 +63,17 @@ class Weights:
         self.stats["bytes"] += a.nbytes
         return name
 
+    def lut_pre(self, name, packed, pal, shape, bits, group=8):
+        """Declare an already-palettised weight (e.g. from GPTQ-LUT): packed indices [N, K] + fp16 palette [N/G, E]."""
+        N, K = int(shape[0]), int(shape[1])
+        E = 1 << bits
+        offI = self.blob.append(bytes(packed), DT_CODE[f"uint{bits}"])
+        offL = self.blob.append(np.ascontiguousarray(pal, np.float16).tobytes(), 1)
+        self.decl.append(f'{ty([N, K])} {name} = constexpr_lut_to_dense(indices = {ty([N, K], f"uint{bits}")}({blobref(offI)}), '
+                         f'lut = {ty([N // group, 1, E, 1])}({blobref(offL)}))[name = string("{name}")];')
+        self.stats["params"] += N * K
+        self.stats["bytes"] += len(packed) + pal.size * 2
+
     def lut(self, name, w, bits=None, group=None, conv_k=None):
         """w [N, K] (or [N, K*kh*kw] reshaped from conv [N, K, kh, kw] when conv_k=(K, kh, kw))."""
         bits = bits or self.bits

@@ -16,6 +16,10 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key><true/>
 	<key>NSPhotoLibraryAddUsageDescription</key><string>Save generated images to your photo library.</string>
 	<key>UILaunchScreen</key><dict/>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array><string>dev.ayasakura.qwenimage.job.*</string></array>
+	<key>UIBackgroundModes</key>
+	<array><string>processing</string></array>
 	<key>UIApplicationSceneManifest</key>
 	<dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 	<key>UISupportedInterfaceOrientations</key>

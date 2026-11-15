@@ -130,6 +130,7 @@ public final class TextEncoder {
     public let maxTokens: Int
     let prefixIds: [Int32]
     let theta: Double
+    public var shouldCancel: (() -> Bool)? = nil
 
     public init(dir: URL) throws {
         m = try StageManifest(dir: dir)
@@ -180,6 +181,7 @@ public final class TextEncoder {
         }
         var cur = h
         for i in 0..<names.count {
+            if shouldCancel?() == true { throw QIError.input("cancelled") }
             let p = try stream.get(i)
             p["p0_prefill", "d_cos"].write(c); p["p0_prefill", "e_sin"].write(s); p["p0_prefill", "j_mask"].write(mask)
             p["p0_prefill", "a_h"].write(cur)

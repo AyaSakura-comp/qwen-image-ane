@@ -189,7 +189,7 @@ class DiTRunner:
             self.attn_nm[T] = p
         return self.attn_nm[T]
 
-    def __call__(self, emb, width, height, seed, progress=None):
+    def __call__(self, emb, width, height, seed, progress=None, on_step=None):
         Lp, C = self.Lp, self.C
         L = min(emb.shape[0], Lp)
         hh, ww = height // 16, width // 16
@@ -225,6 +225,8 @@ class DiTRunner:
         nsteps = len(self.sig) - 1
         for i in range(nsteps):
             ts = time.time()
+            if on_step:
+                on_step(i, lat.copy())
             self.set_mod(i + 1)
             latp = np.zeros((Sp, 64), np.float16); latp[:S] = lat
             x = np.empty((Sp, H), np.float16)

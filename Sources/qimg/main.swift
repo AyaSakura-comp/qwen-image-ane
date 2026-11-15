@@ -19,11 +19,47 @@ if let p = opt("--prefetch") { o.prefetch = Int(p)! }
 let out = opt("--out") ?? "qimg_\(o.width)x\(o.height)_s\(o.seed).png"
 let crop = opt("--crop") ?? "1620x1080"
 let tokensOnly = flag("--tokens")
+let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly = flag("--hashes")
 let prompt = args.joined(separator: " ")
 do {
     if tokensOnly {
         let te = try TextEncoder(dir: models.appendingPathComponent("te_lut8"))
         print(te.userTokens(prompt).map(String.init).joined(separator: " "))
+        exit(0)
+    }
+    if hashesOnly {
+        // Precompute each program's ANE cache identity on the Mac (stored in the manifests as "ane_hashes"), so
+        // the device can load compiled programs without weight files and without hashing gigabytes.
+        let cfg = (try JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
+        for key in ["te", "dit", "vae"] {
+            let dir = models.appendingPathComponent(cfg[key] as? String ?? "")
+            let murl = dir.appendingPathComponent("manifest.json")
+            var man = (try JSONSerialization.jsonObject(with: Data(contentsOf: murl)) as? [String: Any]) ?? [:]
+            var progs = man["programs"] as? [String: Any] ?? [:]
+            var n = 0
+            for (name, v) in progs {
+                guard var e = v as? [String: Any], let bin = e["bin"] as? String, let mil = e["mil"] as? String else { continue }
+                let milText = try String(contentsOf: dir.appendingPathComponent(mil), encoding: .utf8)
+                let w = try Data(contentsOf: dir.appendingPathComponent(bin), options: .alwaysMapped)
+                e["ane_hashes"] = ANEProgramHashes(mil: milText, weights: w)
+                progs[name] = e; n += 1
+            }
+            man["programs"] = progs
+            try JSONSerialization.data(withJSONObject: man, options: [.prettyPrinted, .sortedKeys]).write(to: murl)
+            print("\(key): hashed \(n) programs")
+        }
+        exit(0)
+    }
+    if prepareOnly || statusOnly {
+        let prep = try ANEPreparer(modelsDir: models)
+        if statusOnly {
+            let r = prep.status()
+            print("ANE cache: \(r.cached)/\(r.total) programs compiled (checked in \(String(format: "%.1f", r.seconds))s)")
+        } else {
+            let r = try prep.prepare { i, n, name in if i % 8 == 0 || i == n { FileHandle.standardError.write("prepare \(i)/\(n) \(name)\n".data(using: .utf8)!) } }
+            print("prepared \(r.total): compiled \(r.compiled), cached \(r.cached), failed \(r.failed) in \(String(format: "%.0f", r.seconds))s")
+            r.errors.forEach { print("  \($0)") }
+        }
         exit(0)
     }
     let runtime = FileManager.default.temporaryDirectory.appendingPathComponent("qimg-runtime")

@@ -30,7 +30,8 @@ struct ContentView: View {
                     Button {
                         model.generate()
                     } label: {
-                        Label(model.running ? "Generating…" : "Generate on the Neural Engine", systemImage: "sparkles")
+                        Label(model.running ? model.jobTitle + "…" : (model.prepared ? "Generate on the Neural Engine" : "Prepare + Generate"),
+                              systemImage: "sparkles")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -39,10 +40,31 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             ProgressView(value: model.fraction)
                             HStack {
-                                Text(model.stage).font(.footnote)
+                                Text(model.stage).font(.footnote).lineLimit(1)
                                 Spacer()
                                 Text(String(format: "%.0f s", model.elapsed)).font(.footnote.monospacedDigit())
                             }.foregroundStyle(.secondary)
+                            if model.running {
+                                HStack {
+                                    if model.background {
+                                        Label("Keeps running if you switch apps", systemImage: "arrow.up.forward.app").font(.caption2)
+                                    }
+                                    Spacer()
+                                    Button("Cancel", role: .destructive) { model.cancel() }.font(.caption)
+                                }.foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if model.modelsPresent {
+                        HStack {
+                            Image(systemName: model.prepared ? "checkmark.seal" : "hammer").foregroundStyle(model.prepared ? .green : .orange)
+                            Text(model.cacheLine).font(.caption)
+                            Spacer()
+                            Menu {
+                                Button("Prepare (precompile all programs)") { model.prepare() }
+                                Button("Check ANE cache") { model.checkCache() }
+                            } label: { Image(systemName: "ellipsis.circle") }
+                            .disabled(model.running)
                         }
                     }
                     DisclosureGroup("Log", isExpanded: $showLog) {
@@ -51,7 +73,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
-                    Text("Qwen-Image-2.1-Turbo (7B DiT, 8 steps) + Qwen3-VL-8B text encoder + VAE, all on the Apple Neural Engine via direct ANE programs. The first run compiles every program and takes several minutes.")
+                    Text("Qwen-Image-2.1-Turbo (7B DiT, 8 steps) + Qwen3-VL-8B text encoder + VAE, all on the Apple Neural Engine via direct ANE programs. Prepare compiles every program once (several minutes); after that, generation only loads the compiled programs.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 .padding()

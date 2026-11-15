@@ -122,7 +122,51 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
     NSArray<ANEProc *> *_procs;
 }
 
+static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NSDictionary *perFileHashes, NSString *hex) {
+    // Hash-only mode: aned finds compiled programs by SHA256(MIL)_SHA256(weights); once a program is compiled, a
+    // placeholder blob plus the real hashes loads it (the weight file itself is no longer needed on the device).
+    NSData *w = weights ?: (weightsHash ? [NSMutableData dataWithLength:128] : nil);
+    NSDictionary *wdict = w ? @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": w}} : @{};
+    id desc = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(gDesc, @selector(modelWithMILText:weights:optionsPlist:), milData, wdict, nil);
+    if (!desc) return nil;
+    if (!weights && weightsHash) {
+        [desc setValue:weightsHash forKey:@"weightsHash"];
+        if (perFileHashes) [desc setValue:perFileHashes forKey:@"perFileHashes"];
+    }
+    id mdl = ((id(*)(Class, SEL, id))objc_msgSend)(gInMem, @selector(inMemoryModelWithDescriptor:), desc);
+    if (!weights && weightsHash) {
+        if (hex) [mdl setValue:hex forKey:@"hexStringIdentifier"];
+        if (perFileHashes) [mdl setValue:perFileHashes forKey:@"perFileHashes"];
+    }
+    return mdl;
+}
+
++ (NSDictionary *)hashesForMIL:(NSString *)mil weights:(NSData *)weights {
+    if (!ane_load()) return @{};
+    @autoreleasepool {
+        id mdl = make_model([mil dataUsingEncoding:NSUTF8StringEncoding], weights, nil, nil, nil);
+        id desc = [mdl valueForKey:@"descriptor"];
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        d[@"hex"] = [mdl valueForKey:@"hexStringIdentifier"];
+        if ([desc valueForKey:@"weightsHash"]) d[@"weights_hash"] = [desc valueForKey:@"weightsHash"];
+        if ([desc valueForKey:@"perFileHashes"]) d[@"per_file_hashes"] = [desc valueForKey:@"perFileHashes"];
+        return d;
+    }
+}
+
++ (BOOL)isCompiledMIL:(NSString *)mil hashes:(NSDictionary *)h {
+    if (!ane_load()) return NO;
+    @autoreleasepool {
+        id mdl = make_model([mil dataUsingEncoding:NSUTF8StringEncoding], nil, h[@"weights_hash"], h[@"per_file_hashes"], h[@"hex"]);
+        return mdl && ((BOOL(*)(id, SEL))objc_msgSend)(mdl, @selector(compiledModelExists));
+    }
+}
+
 + (instancetype)compileMIL:(NSString *)mil weights:(NSData *)weights procedures:(NSArray<NSDictionary *> *)procs error:(NSError **)error {
+    return [self compileMIL:mil weights:weights hashes:nil procedures:procs error:error];
+}
+
++ (instancetype)compileMIL:(NSString *)mil weights:(NSData *)weights hashes:(NSDictionary *)hashes procedures:(NSArray<NSDictionary *> *)procs error:(NSError **)error {
     if (!ane_load()) {
         if (error) *error = [NSError errorWithDomain:@"ANE" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"AppleNeuralEngine.framework unavailable"}];
         return nil;
@@ -135,7 +179,7 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
         if (error) *error = [NSError errorWithDomain:@"ANE" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"descriptor creation failed"}];
         return nil;
     }
-    id mdl = ((id(*)(Class, SEL, id))objc_msgSend)(gInMem, @selector(inMemoryModelWithDescriptor:), desc);
+    id mdl = make_model(milData, weights, hashes[@"weights_hash"], hashes[@"per_file_hashes"], hashes[@"hex"]);
     NSString *hx = ((id(*)(id, SEL))objc_msgSend)(mdl, @selector(hexStringIdentifier));
     NSString *td = [NSTemporaryDirectory() stringByAppendingPathComponent:hx];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -154,6 +198,10 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
         cached = ((BOOL(*)(id, SEL))objc_msgSend)(mdl, @selector(compiledModelExists));
     }
     BOOL ok = YES;
+    if (!cached && !weights && hashes[@"weights_hash"]) {
+        if (error) *error = [NSError errorWithDomain:@"ANE" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"not compiled on this device and the weights are not present (re-push them)"}];
+        return nil;
+    }
     if (!cached) {
         writeSources();
         ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(mdl, @selector(compileWithQoS:options:error:), 21, @{}, &e);
@@ -251,6 +299,19 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
 }
 
 - (BOOL)loadedFromCache { return _wasCached; }
+
++ (BOOL)isCompiledMIL:(NSString *)mil weights:(NSData *)weights {
+    if (!ane_load()) return NO;
+    @autoreleasepool {
+        NSData *milData = [mil dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *wdict = weights ? @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": weights}} : @{};
+        id desc = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(gDesc, @selector(modelWithMILText:weights:optionsPlist:), milData, wdict, nil);
+        if (!desc) return NO;
+        id mdl = ((id(*)(Class, SEL, id))objc_msgSend)(gInMem, @selector(inMemoryModelWithDescriptor:), desc);
+        if (![mdl respondsToSelector:@selector(compiledModelExists)]) return NO;
+        return ((BOOL(*)(id, SEL))objc_msgSend)(mdl, @selector(compiledModelExists));
+    }
+}
 
 - (void)bindSurface:(IOSurfaceRef)surf isOutput:(BOOL)isOut index:(int)i procedure:(int)p {
     ANEProc *pr = _procs[p];

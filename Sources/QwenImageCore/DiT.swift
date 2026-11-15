@@ -87,6 +87,7 @@ public final class DiTRunner {
     var attnImage: [Int: Program] = [:]
     let runtimeDir: URL
     public var timings = DiTTimings()
+    public var shouldCancel: (() -> Bool)? = nil
 
     /// resident: keep all 32 block programs loaded (Mac); otherwise stream them with `ahead` prefetch (iPhone).
     public init(dir: URL, resident: Bool, ahead: Int = 2, runtimeDir: URL) throws {
@@ -193,6 +194,7 @@ public final class DiTRunner {
         var txtKV: [([Float16], [Float16])] = []
         let KTt = attnText["p0_attn", "b_k"], VTt = attnText["p0_attn", "c_v"]
         for b in 0..<nb {
+            if shouldCancel?() == true { throw QIError.input("cancelled") }
             let p = try blocks.get(b)
             if b == 0 { setMod(p, row: 0) }
             try layer(p, x: &x, cos: tc, sin: ts, attn: attnText, k0: 0, kvRows: Lp, mask: tm, maskCols: Lp)
@@ -226,6 +228,7 @@ public final class DiTRunner {
                 x.withUnsafeMutableBufferPointer { imgIn["p0_main", "o_x"].read($0.baseAddress! + ch * C * H) }
             }
             for b in 0..<nb {
+                if shouldCancel?() == true { throw QIError.input("cancelled") }
                 let p = try blocks.get(b)
                 if b == 0 { setMod(p, row: i + 1) }
                 for h in 0..<NH {

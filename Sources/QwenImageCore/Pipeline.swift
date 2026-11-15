@@ -10,6 +10,8 @@ public final class QwenImagePipeline {
         /// Keep all programs of a stage loaded (needs ~7.5 GB free: Macs). false = stream programs (iPhone).
         public var resident = false
         public var prefetch = 2
+        /// Polled between programs; returning true aborts with QIError.input("cancelled").
+        public var shouldCancel: (() -> Bool)? = nil
         public init() {}
     }
 
@@ -40,9 +42,11 @@ public final class QwenImagePipeline {
         guard o.width % 16 == 0, o.height % 16 == 0 else { throw QIError.input("width/height must be multiples of 16") }
         var t: [String: Double] = [:]
         let T0 = Date()
+        let compiles0 = aneCompileCount
         // stage weights in the progress bar: text 0.08, DiT 0.86, VAE 0.06
         progress?("Loading text encoder", 0)
         let te = try TextEncoder(dir: teDir)
+        te.shouldCancel = o.shouldCancel
         let (emb, L, tte) = try te.encode(prompt, resident: o.resident) { i, n in
             progress?("Text encoder \(i)/\(n)", 0.08 * Double(i) / Double(n))
         }
@@ -51,6 +55,7 @@ public final class QwenImagePipeline {
         let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,
                                 runtimeDir: runtimeDir.appendingPathComponent("dit"))
         t["dit_load"] = dit.timings.load
+        dit.shouldCancel = o.shouldCancel
         let lat = try dit.run(emb: emb, L: L, width: o.width, height: o.height, seed: o.seed) { s, f in
             progress?(s, 0.08 + 0.86 * f)
         }
@@ -62,9 +67,11 @@ public final class QwenImagePipeline {
         progress?("VAE decoder", 0.94)
         let tv = Date()
         let vae = try VAEDecoder(dir: vaeDir)
+        if o.shouldCancel?() == true { throw QIError.input("cancelled") }
         let img = try vae.decode(lat: lat, width: o.width, height: o.height) { f in progress?("VAE decoder", 0.94 + 0.06 * f) }
         t["vae"] = Date().timeIntervalSince(tv)
         t["total"] = Date().timeIntervalSince(T0)
+        t["ane_compiles"] = Double(aneCompileCount - compiles0)   // > 1 (the per-prompt attention) means the cache was purged
         progress?("Done", 1)
         return Result(rgba: img, latents: lat, width: o.width, height: o.height, timings: t, promptTokens: L)
     }

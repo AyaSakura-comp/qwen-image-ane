@@ -20,6 +20,9 @@ public struct ProgramEntry {
     public let bin: String?
     public let procs: [ProcSpec]
     public let weightBytes: Int
+    /// {hex, weights_hash, per_file_hashes}: identifies the compiled program in aned's cache (computed on the Mac),
+    /// so a compiled program loads without its weight file.
+    public var hashes: [String: Any]? = nil
 }
 
 /// manifest.json of one converted stage (te_*, dit_*, vae_*): programs plus stage-specific settings.
@@ -57,7 +60,8 @@ public struct StageManifest {
             return ProcSpec(name: n, inputs: parseSpecs(d["inputs"]), outputs: parseSpecs(d["outputs"]))
         }
         return ProgramEntry(name: name, mil: mil, bin: e["bin"] as? String, procs: procs,
-                            weightBytes: (e["weight_bytes"] as? NSNumber)?.intValue ?? 0)
+                            weightBytes: (e["weight_bytes"] as? NSNumber)?.intValue ?? 0,
+                            hashes: e["ane_hashes"] as? [String: Any])
     }
 
     public func int(_ k: String) -> Int? { (raw[k] as? NSNumber)?.intValue }

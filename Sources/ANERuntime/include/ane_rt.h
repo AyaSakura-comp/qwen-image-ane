@@ -28,6 +28,18 @@ NS_ASSUME_NONNULL_BEGIN
                             weights:(nullable NSData *)weights
                          procedures:(NSArray<NSDictionary *> *)procs   // each: @{@"in": @[@bytes...], @"out": @[@bytes...]}
                               error:(NSError * _Nullable * _Nullable)error;
+/// {hex, weights_hash, per_file_hashes} identifying a program in aned's compiled-model cache (computed on a Mac).
++ (NSDictionary *)hashesForMIL:(NSString *)mil weights:(nullable NSData *)weights;
+/// Cache check from the hashes alone (no weight file needed, nothing hashed).
++ (BOOL)isCompiledMIL:(NSString *)mil hashes:(NSDictionary *)hashes;
+/// weights == nil && hashes != nil: load an already-compiled program without its weight file (fails if not cached).
++ (nullable instancetype)compileMIL:(NSString *)mil
+                            weights:(nullable NSData *)weights
+                             hashes:(nullable NSDictionary *)hashes
+                         procedures:(NSArray<NSDictionary *> *)procs
+                              error:(NSError * _Nullable * _Nullable)error;
+/// YES when aned already holds the compiled program for this MIL + weights (no load, no compile).
++ (BOOL)isCompiledMIL:(NSString *)mil weights:(nullable NSData *)weights;
 /// Synchronous evaluation of procedure `p`.
 - (BOOL)eval:(int)p error:(NSError * _Nullable * _Nullable)error;
 - (IOSurfaceRef)inputSurface:(int)i procedure:(int)p;

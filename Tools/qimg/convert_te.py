@@ -78,13 +78,17 @@ def system_prefix_kv(g, ids):
     return out
 
 
-def build_layer(g, i, S, bits, group, outdir, prefix_kv, keep_deq=False):
+def build_layer(g, i, S, bits, group, outdir, prefix_kv, keep_deq=False, quant=None):
     W = Weights(bits, group)
     p = f"blk.{i}."
     deq = {}
+    z = np.load(os.path.join(quant, f"blk{i:02d}.npz")) if quant else None
     for n, t in [("wq", "attn_q"), ("wk", "attn_k"), ("wv", "attn_v"), ("wo", "attn_output"),
                  ("wg", "ffn_gate"), ("wu", "ffn_up"), ("wd", "ffn_down")]:
-        deq[n] = W.lut(n, g.get(p + t + ".weight"))
+        if z is not None:
+            W.lut_pre(n, z[n + "_idx"].tobytes(), z[n + "_lut"], z[n + "_shape"], bits, group)
+        else:
+            deq[n] = W.lut(n, g.get(p + t + ".weight"))
     W.fp16("n_att", g.get(p + "attn_norm.weight"))
     W.fp16("n_ffn", g.get(p + "ffn_norm.weight"))
     W.fp16("n_q", g.get(p + "attn_q_norm.weight") / np.sqrt(HD))  # 1/sqrt(d) folded into the q norm
@@ -112,6 +116,7 @@ if __name__ == "__main__":
     ap.add_argument("--lp", type=int, default=256, help="max user tokens (after the fixed system prompt)")
     ap.add_argument("--layers", default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--quant", default=None, help="GPTQ-LUT dir (models/quant/te_gptqN) instead of plain k-means")
     a = ap.parse_args()
     out = a.out or os.path.join(MODELS, "ane", f"te_lut{a.bits}")
     os.makedirs(out, exist_ok=True)
@@ -127,7 +132,7 @@ if __name__ == "__main__":
     layers = range(NL) if a.layers is None else [int(x) for x in a.layers.split(",")]
     for i in layers:
         t0 = time.time()
-        e, _ = build_layer(g, i, a.lp, a.bits, a.group, out, pkv)
+        e, _ = build_layer(g, i, a.lp, a.bits, a.group, out, pkv, quant=a.quant)
         man["programs"][e["name"]] = e
         json.dump(man, open(mpath, "w"), indent=1)
         print(f"layer {i}: {e['weight_bytes'] / 1e6:.0f} MB in {time.time() - t0:.1f}s", flush=True)
