@@ -39,8 +39,12 @@ final class BackgroundJob {
         if #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask { t.progress.totalUnitCount = 1000 }
     }
 
+    /// iOS ended the continued-processing task while the app was in the foreground: keep working without it
+    /// (a foreground app is not suspended); only a backgrounded job has to stop.
+    var detached = false
+
     func report(title: String, stage: String, fraction: Double) {
-        guard #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask else { return }
+        guard !detached, #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask else { return }
         t.progress.completedUnitCount = Int64(max(0, min(1, fraction)) * 1000)
         if Date().timeIntervalSince(lastUpdate) > 1 {
             lastUpdate = Date()
@@ -49,7 +53,7 @@ final class BackgroundJob {
     }
 
     func finish(success: Bool) {
-        guard #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask else { return }
+        guard !detached, #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask else { return }
         t.progress.completedUnitCount = t.progress.totalUnitCount
         t.setTaskCompleted(success: success)
     }
@@ -74,10 +78,20 @@ final class JobRunner {
     func start(title: String, subtitle: String, onMode: @escaping (Bool) -> Void, work: @escaping (BackgroundJob) -> Void) {
         if #available(iOS 26.0, *) {
             let id = Self.idPrefix + "." + UUID().uuidString
+            _ = AppActivity.shared
             let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { task in
                 guard let t = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
                 let job = BackgroundJob(task: t)
-                t.expirationHandler = { job.expired = true; job.cancelled = true }
+                t.expirationHandler = {
+                    job.expired = true
+                    if AppActivity.shared.foreground {
+                        job.detached = true
+                        t.setTaskCompleted(success: false)
+                        print("QIMG continued-processing task expired in the foreground; continuing without it")
+                    } else {
+                        job.cancelled = true
+                    }
+                }
                 onMode(true)
                 JobRunner.thread { work(job) }
             }

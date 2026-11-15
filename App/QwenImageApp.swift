@@ -19,8 +19,8 @@ struct SizePreset: Hashable, Identifiable {
     let name: String, width: Int, height: Int
     var id: String { name }
     static let all: [SizePreset] = [
-        SizePreset(name: "1080p 3:2 (1632×1088)", width: 1632, height: 1088),
-        SizePreset(name: "720p 3:2 (1088×720)", width: 1088, height: 720),
+        SizePreset(name: "720p 3:2 (1088×720) ~1.5 min", width: 1088, height: 720),
+        SizePreset(name: "1080p 3:2 (1632×1088) ~5 min", width: 1632, height: 1088),
         SizePreset(name: "720p 16:9 (1280×720)", width: 1280, height: 720),
         SizePreset(name: "2:3 portrait (1088×1632)", width: 1088, height: 1632),
         SizePreset(name: "3:2 small (768×512)", width: 768, height: 512),
