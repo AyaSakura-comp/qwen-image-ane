@@ -18,7 +18,8 @@ public final class ANEPreparer {
     public let items: [Item]
     let markerURL: URL
 
-    public init(modelsDir: URL) throws {
+    /// stateDir: where prepared.json goes (default modelsDir; must be writable — not the app bundle).
+    public init(modelsDir: URL, stateDir: URL? = nil) throws {
         let cfgData = try Data(contentsOf: modelsDir.appendingPathComponent("qimage.json"))
         let cfg = (try JSONSerialization.jsonObject(with: cfgData) as? [String: Any]) ?? [:]
         var items: [Item] = []
@@ -33,7 +34,7 @@ public final class ANEPreparer {
             }
         }
         self.items = items
-        markerURL = modelsDir.appendingPathComponent("prepared.json")
+        markerURL = (stateDir ?? modelsDir).appendingPathComponent("prepared.json")
     }
 
     public var lastReport: PrepareReport? {

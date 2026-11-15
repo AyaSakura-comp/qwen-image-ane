@@ -49,7 +49,13 @@ final class GeneratorModel: ObservableObject {
     @Published var prepared = false
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    var modelsDir: URL { docs.appendingPathComponent("models") }
+    /// Models: read straight from the app bundle when it ships the weights (AppModels/with_weights) — no copy, the
+    /// bundle is the only copy on the phone; otherwise Documents/models (small bundle + weights pushed from the Mac).
+    var bundleModels: URL? { Bundle.main.url(forResource: "AppModels", withExtension: nil) }
+    var docsModels: URL { docs.appendingPathComponent("models") }
+    var modelsDir: URL { bundleHasWeights ? bundleModels! : docsModels }
+    /// prepared.json and other writable state
+    var stateDir: URL { docsModels }
     var runtimeDir: URL { FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("runtime") }
     var modelsPresent: Bool { FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("qimage.json").path) }
     private var timer: Timer?
@@ -77,17 +83,30 @@ final class GeneratorModel: ObservableObject {
     }
 
     func installBundledModels() {
-        guard let src = Bundle.main.url(forResource: "AppModels", withExtension: nil),
+        guard let src = bundleModels,
               let id = try? String(contentsOf: src.appendingPathComponent("bundle_id.txt"), encoding: .utf8) else { return }
         let fm = FileManager.default
-        let marker = modelsDir.appendingPathComponent(".bundle_id")
+        if bundleHasWeights {
+            // read in place from the bundle: drop any Documents copies of the stage folders (they would double the space)
+            var freed = 0
+            for sub in (try? fm.contentsOfDirectory(atPath: docsModels.path)) ?? [] where sub != "prepared.json" {
+                let u = docsModels.appendingPathComponent(sub)
+                if let e = fm.enumerator(at: u, includingPropertiesForKeys: [.fileSizeKey]) {
+                    for case let f as URL in e { freed += (try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 }
+                }
+                try? fm.removeItem(at: u)
+            }
+            if freed > 0 { note(String(format: "removed %.2f GB of Documents model copies (models are read from the app bundle)", Double(freed) / 1e9)) }
+            return
+        }
+        let marker = docsModels.appendingPathComponent(".bundle_id")
         if (try? String(contentsOf: marker, encoding: .utf8)) == id { return }
         var n = 0, bytes = 0
         let en = fm.enumerator(at: src, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey])
         while let u = en?.nextObject() as? URL {
             let rel = String(u.path.dropFirst(src.path.count + 1))
             if rel == "bundle_id.txt" || rel == "with_weights" { continue }
-            let dst = modelsDir.appendingPathComponent(rel)
+            let dst = docsModels.appendingPathComponent(rel)
             let rv = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
             if rv?.isDirectory == true { try? fm.createDirectory(at: dst, withIntermediateDirectories: true); continue }
             if rel == "qimage.json" || rel.hasSuffix("manifest.json") || !fm.fileExists(atPath: dst.path) {
@@ -100,9 +119,9 @@ final class GeneratorModel: ObservableObject {
     }
 
     func onLaunch() {
-        try? FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: docsModels, withIntermediateDirectories: true)
         installBundledModels()
-        if modelsPresent, let p = try? ANEPreparer(modelsDir: modelsDir), let r = p.lastReport {
+        if modelsPresent, let p = try? ANEPreparer(modelsDir: modelsDir, stateDir: stateDir), let r = p.lastReport {
             prepared = r.failed == 0
             cacheLine = "Prepared \(r.total) programs (\(r.compiled) compiled, \(r.cached) cached) on \(r.date.formatted(date: .abbreviated, time: .shortened))"
         } else if modelsPresent {
@@ -170,10 +189,10 @@ final class GeneratorModel: ObservableObject {
     func checkCache(exitWhenDone: Bool = true) {
         guard modelsPresent, !running else { if exitAfter && exitWhenDone { exit(0) }; return }
         cacheLine = "Checking ANE cache…"
-        let dir = modelsDir
+        let dir = modelsDir, st = stateDir
         JobRunner.thread { [weak self] in
             let t0 = Date()
-            let prep = try? ANEPreparer(modelsDir: dir)
+            let prep = try? ANEPreparer(modelsDir: dir, stateDir: st)
             let r = prep?.status()
             let missing = prep?.missing().count ?? 0
             Task { @MainActor in
@@ -192,12 +211,12 @@ final class GeneratorModel: ObservableObject {
     func prepare(thenGenerate: Bool = false) {
         guard !running, modelsPresent else { return }
         begin("Preparing ANE programs")
-        let dir = modelsDir, keepWeights = bundleHasWeights
+        let dir = modelsDir, keepWeights = bundleHasWeights, st = stateDir
         JobRunner.shared.start(title: "Preparing Neural Engine", subtitle: "Compiling programs (one time)",
                                onMode: { bg in Task { @MainActor in self.background = bg } }) { [weak self] job in
             Task { @MainActor in self?.currentJob = job }
             do {
-                let prep = try ANEPreparer(modelsDir: dir)
+                let prep = try ANEPreparer(modelsDir: dir, stateDir: st)
                 var lastName = ""
                 let r = try prep.prepare(deleteWeights: !keepWeights, shouldCancel: { job.cancelled }) { i, n, name in
                     let f = Double(i) / Double(max(n, 1))
@@ -234,7 +253,7 @@ final class GeneratorModel: ObservableObject {
         if !prepared && !force { prepare(thenGenerate: true); return }
         begin("Generating"); image = nil; savedURL = nil
         let prompt = self.prompt, size = self.size, seed = self.seed
-        let models = modelsDir, runtime = runtimeDir
+        let models = modelsDir, runtime = runtimeDir, docsDir = docs
         _ = AppActivity.shared   // start observing foreground/background on the main thread
         note("generate \(size.width)x\(size.height) seed \(seed) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
         JobRunner.shared.start(title: "Generating image", subtitle: "\(size.width)×\(size.height) on the Neural Engine",
@@ -257,7 +276,7 @@ final class GeneratorModel: ObservableObject {
                     }
                 }
                 let cg = makeImage(r.rgba, width: r.width, height: r.height)
-                let outDir = models.deletingLastPathComponent().appendingPathComponent("outputs", isDirectory: true)
+                let outDir = docsDir.appendingPathComponent("outputs", isDirectory: true)
                 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
                 let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
                 if let cg { try? writePNG(cg, to: file) }
