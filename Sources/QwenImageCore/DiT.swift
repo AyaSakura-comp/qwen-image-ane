@@ -51,25 +51,72 @@ func cosSin(_ ang: ArraySlice<[Double]>, rows n: Int) -> ([Float16], [Float16]) 
     return (c, s)
 }
 
-/// Weight-free attention of one query chunk against exactly T keys (no mask), compiled at runtime per prompt length.
-func attentionMIL(C: Int, T: Int) -> String {
+/// Weight-free attention of one query chunk (C rows) against exactly T keys (no mask), compiled at runtime per prompt length.
+/// Softmax is spelled out instead of using the fused softmax op (which costs ~3 extra DRAM passes over the [32,C,T] scores):
+/// keys are split into KB blocks; per block: s = q k^T, m = rowmax, e = exp(s - m), u = e V, l = e @ ones (row sums on the
+/// matmul unit), then an exact online-softmax combine o = sum_b w_b u_b / sum_b w_b l_b with w_b = exp(m_b - max_b m_b).
+/// KB = 1 is the plain explicit form. Exact rewrite (cos 0.99999 vs fp32, same as the softmax op).
+func attentionMIL(C: Int, T: Int, KB: Int = 1) -> String {
     let hdr = "program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3500.14.1\"}, {\"coremlc-version\", \"3500.32.1\"}})]\n{\n"
-    return hdr + """
-        func p0_attn<ios18>(tensor<fp16, [1, 32, \(C), 128]> a_q, tensor<fp16, [1, 32, \(T), 128]> b_k, tensor<fp16, [1, 32, \(T), 128]> c_v) {
-            bool bF = const()[name = string("bF"), val = bool(false)];
-            bool bT = const()[name = string("bT"), val = bool(true)];
-            int32 ax = const()[name = string("ax"), val = int32(-1)];
-            tensor<int32, [4]> pm = const()[name = string("pm"), val = tensor<int32, [4]>([0, 2, 1, 3])];
-            tensor<int32, [3]> sh = const()[name = string("sh"), val = tensor<int32, [3]>([1, \(C), 4096])];
-            tensor<fp16, [1, 32, \(C), \(T)]> s = matmul(transpose_x = bF, transpose_y = bT, x = a_q, y = b_k)[name = string("s")];
-            tensor<fp16, [1, 32, \(C), \(T)]> a = softmax(axis = ax, x = s)[name = string("a")];
-            tensor<fp16, [1, 32, \(C), 128]> o = matmul(transpose_x = bF, transpose_y = bF, x = a, y = c_v)[name = string("o")];
-            tensor<fp16, [1, \(C), 32, 128]> ot = transpose(perm = pm, x = o)[name = string("ot")];
-            tensor<fp16, [1, \(C), 4096]> o_o = reshape(shape = sh, x = ot)[name = string("o_o")];
-        } -> (o_o);
+    let tb = (0..<KB).map { T / KB + ($0 < T % KB ? 1 : 0) }
+    func ty(_ s: [Int]) -> String { "tensor<fp16, [\(s.map(String.init).joined(separator: ", "))]>" }
+    var L: [String] = []
+    L.append("bool bF = const()[name = string(\"bF\"), val = bool(false)];")
+    L.append("bool bT = const()[name = string(\"bT\"), val = bool(true)];")
+    L.append("tensor<int32, [1]> ax = const()[name = string(\"ax\"), val = tensor<int32, [1]>([-1])];")
+    L.append("fp16 one = const()[name = string(\"one\"), val = fp16(0x1p+0)];")
+    L.append("tensor<int32, [4]> pm = const()[name = string(\"pm\"), val = tensor<int32, [4]>([0, 2, 1, 3])];")
+    L.append("tensor<int32, [3]> sh = const()[name = string(\"sh\"), val = tensor<int32, [3]>([1, \(C), 4096])];")
+    var ks = ["b_k"], vs = ["c_v"]
+    if KB > 1 {
+        L.append("int32 a2 = const()[name = string(\"a2\"), val = int32(2)];")
+        L.append("tensor<int32, [\(KB)]> tb = const()[name = string(\"tb\"), val = tensor<int32, [\(KB)]>([\(tb.map(String.init).joined(separator: ", "))])];")
+        ks = (0..<KB).map { "k\($0)" }; vs = (0..<KB).map { "v\($0)" }
+        for (nm, src, parts) in [("k", "b_k", ks), ("v", "c_v", vs)] {
+            let lhs = zip(parts, tb).map { "\(ty([1, 32, $1, 128])) \($0)" }.joined(separator: ", ")
+            L.append("\(lhs) = split(axis = a2, split_sizes = tb, x = \(src))[name = string(\"\(nm)0\")];")
+        }
     }
-
-    """
+    for i in 0..<KB {
+        let t = tb[i]
+        L.append("tensor<int32, [4]> os\(i) = const()[name = string(\"os\(i)\"), val = tensor<int32, [4]>([1, 32, \(t), 1])];")
+        L.append("\(ty([1, 32, C, t])) s\(i) = matmul(transpose_x = bF, transpose_y = bT, x = a_q, y = \(ks[i]))[name = string(\"s\(i)\")];")
+        L.append("\(ty([1, 32, C, 1])) m\(i) = reduce_max(axes = ax, keep_dims = bT, x = s\(i))[name = string(\"m\(i)\")];")
+        L.append("\(ty([1, 32, C, t])) d\(i) = sub(x = s\(i), y = m\(i))[name = string(\"d\(i)\")];")
+        L.append("\(ty([1, 32, C, t])) e\(i) = exp(x = d\(i))[name = string(\"e\(i)\")];")
+        L.append("\(ty([1, 32, C, 128])) u\(i) = matmul(transpose_x = bF, transpose_y = bF, x = e\(i), y = \(vs[i]))[name = string(\"u\(i)\")];")
+        L.append("\(ty([1, 32, t, 1])) n\(i) = fill(shape = os\(i), value = one)[name = string(\"n\(i)\")];")
+        L.append("\(ty([1, 32, C, 1])) l\(i) = matmul(transpose_x = bF, transpose_y = bF, x = e\(i), y = n\(i))[name = string(\"l\(i)\")];")
+    }
+    if KB == 1 {
+        L.append("\(ty([1, 32, C, 128])) o = real_div(x = u0, y = l0)[name = string(\"o\")];")
+    } else {
+        let cs = [1, 32, C, KB]
+        L.append("int32 a3 = const()[name = string(\"a3\"), val = int32(3)];")
+        L.append("bool il = const()[name = string(\"il\"), val = bool(false)];")
+        L.append("\(ty(cs)) mc = concat(axis = a3, interleave = il, values = (\((0..<KB).map { "m\($0)" }.joined(separator: ", "))))[name = string(\"mc\")];")
+        L.append("\(ty([1, 32, C, 1])) mm = reduce_max(axes = ax, keep_dims = bT, x = mc)[name = string(\"mm\")];")
+        L.append("\(ty(cs)) wd = sub(x = mc, y = mm)[name = string(\"wd\")];")
+        L.append("\(ty(cs)) w = exp(x = wd)[name = string(\"w\")];")
+        L.append("\(ty(cs)) lc = concat(axis = a3, interleave = il, values = (\((0..<KB).map { "l\($0)" }.joined(separator: ", "))))[name = string(\"lc\")];")
+        L.append("\(ty(cs)) wl = mul(x = w, y = lc)[name = string(\"wl\")];")
+        L.append("\(ty([1, 32, C, 1])) ls = reduce_sum(axes = ax, keep_dims = bT, x = wl)[name = string(\"ls\")];")
+        L.append("tensor<int32, [\(KB)]> ones = const()[name = string(\"ones\"), val = tensor<int32, [\(KB)]>([\(Array(repeating: "1", count: KB).joined(separator: ", "))])];")
+        let lhs = (0..<KB).map { "\(ty([1, 32, C, 1])) w\($0)" }.joined(separator: ", ")
+        L.append("\(lhs) = split(axis = a3, split_sizes = ones, x = w)[name = string(\"w0\")];")
+        var acc = "a0"
+        L.append("\(ty([1, 32, C, 128])) a0 = mul(x = u0, y = w0)[name = string(\"a0\")];")
+        for i in 1..<KB {
+            L.append("\(ty([1, 32, C, 128])) p\(i) = mul(x = u\(i), y = w\(i))[name = string(\"p\(i)\")];")
+            L.append("\(ty([1, 32, C, 128])) a\(i)x = add(x = \(acc), y = p\(i))[name = string(\"a\(i)x\")];")
+            acc = "a\(i)x"
+        }
+        L.append("\(ty([1, 32, C, 128])) o = real_div(x = \(acc), y = ls)[name = string(\"o\")];")
+    }
+    L.append("\(ty([1, C, 32, 128])) ot = transpose(perm = pm, x = o)[name = string(\"ot\")];")
+    L.append("\(ty([1, C, 4096])) o_o = reshape(shape = sh, x = ot)[name = string(\"o_o\")];")
+    return hdr + "    func p0_attn<ios18>(\(ty([1, 32, C, 128])) a_q, \(ty([1, 32, T, 128])) b_k, \(ty([1, 32, T, 128])) c_v) {\n"
+        + L.map { "        " + $0 }.joined(separator: "\n") + "\n    } -> (o_o);\n}\n"
 }
 
 public struct DiTTimings {
@@ -122,17 +169,21 @@ public final class DiTRunner {
 
     public var blockCount: Int { blocks.names.count }
 
-    func imageAttention(T: Int) throws -> Program {
-        if let p = attnImage[T] { return p }
-        let name = "attn_c\(C)_t\(T)_nm"
-        try attentionMIL(C: C, T: T).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
+    /// Image attention over CA = r * C query rows per eval with KB key blocks. 720p bench (one block, 3072 x 3140):
+    /// softmax op C=128 96 ms; explicit C=256 KB=1 70 ms; C=512 KB=2 64.5 ms (larger chunks reuse K/V, the
+    /// key split keeps each [32,512,1570] score block at the size where the elementwise passes stay fast).
+    func imageAttention(T: Int, chunks n: Int) throws -> Program {
+        let (CA, KB) = n % 4 == 0 ? (4 * C, 2) : n % 2 == 0 ? (2 * C, 1) : (C, 1)
+        if let p = attnImage[T * 100_000 + CA] { return p }
+        let name = "attn_c\(CA)_t\(T)_kb\(KB)"
+        try attentionMIL(C: CA, T: T, KB: KB).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
         let e = ProgramEntry(name: name, mil: name + ".mil", bin: nil, procs: [ProcSpec(name: "p0_attn",
-            inputs: [TensorSpec(name: "a_q", shape: [1, NH, C, HD]), TensorSpec(name: "b_k", shape: [1, NH, T, HD]),
+            inputs: [TensorSpec(name: "a_q", shape: [1, NH, CA, HD]), TensorSpec(name: "b_k", shape: [1, NH, T, HD]),
                      TensorSpec(name: "c_v", shape: [1, NH, T, HD])],
-            outputs: [TensorSpec(name: "o_o", shape: [1, C, H])])], weightBytes: 0)
+            outputs: [TensorSpec(name: "o_o", shape: [1, CA, H])])], weightBytes: 0)
         let p = try Program(entry: e, dir: runtimeDir)
         p.bindAll(pool)
-        attnImage[T] = p
+        attnImage[T * 100_000 + CA] = p
         return p
     }
 
@@ -173,20 +224,35 @@ public final class DiTRunner {
             qs.withUnsafeMutableBufferPointer { qkvQ.read($0.baseAddress! + c * NH * C * HD) }
             t1 = tick(); tc += t1 - t0
         }
-        for c in 0..<n {
+        let AQ = attn["p0_attn", "a_q"], AO = attn["p0_attn", "o_o"]
+        let CA = AQ.spec.shape[2], r = CA / C   // query rows per attention eval (r chunks of C)
+        precondition(n % r == 0 && (r == 1 || (AQ.contiguous && AO.contiguous)))
+        for ca in 0..<(n / r) {
             var t0 = tick()
-            qs.withUnsafeBufferPointer { attn["p0_attn", "a_q"].write($0.baseAddress! + c * NH * C * HD) }
-            if let mask { mask.withUnsafeBufferPointer { attn["p0_attn", "j_mask"].write($0.baseAddress! + c * C * maskCols) } }
+            if r == 1 {
+                qs.withUnsafeBufferPointer { AQ.write($0.baseAddress! + ca * NH * C * HD) }
+            } else {
+                // qs holds [chunk][head][C][HD]; a_q wants [head][r*C][HD]
+                qs.withUnsafeBufferPointer { src in
+                    for j in 0..<r { for h in 0..<NH {
+                        memcpy(AQ.f16 + (h * CA + j * C) * HD, src.baseAddress! + ((ca * r + j) * NH + h) * C * HD, C * HD * 2)
+                    } }
+                }
+            }
+            if let mask { mask.withUnsafeBufferPointer { attn["p0_attn", "j_mask"].write($0.baseAddress! + ca * C * maskCols) } }
             var t1 = tick(); tc += t1 - t0
             try attn.eval("p0_attn")
             t0 = tick(); ta += t0 - t1
-            x.withUnsafeBufferPointer { p["p1_post", "a_x"].write($0.baseAddress! + c * C * H) }
-            p["p1_post", "b_o"].write(attn["p0_attn", "o_o"].f16)
-            t1 = tick(); tc += t1 - t0
-            try p.eval("p1_post")
-            t0 = tick(); tp += t0 - t1
-            x.withUnsafeMutableBufferPointer { p["p1_post", "o_x"].read($0.baseAddress! + c * C * H) }
-            tc += tick() - t0
+            for j in 0..<r {
+                let c = ca * r + j
+                x.withUnsafeBufferPointer { p["p1_post", "a_x"].write($0.baseAddress! + c * C * H) }
+                if r == 1 { p["p1_post", "b_o"].write(AO.f16) } else { p["p1_post", "b_o"].write(AO.f16 + j * C * H) }
+                t1 = tick(); tc += t1 - t0
+                try p.eval("p1_post")
+                t0 = tick(); tp += t0 - t1
+                x.withUnsafeMutableBufferPointer { p["p1_post", "o_x"].read($0.baseAddress! + c * C * H) }
+                let t2 = tick(); tc += t2 - t0; t0 = t2
+            }
         }
         if QIMG_PROFILE && mask == nil {
             for (k, v) in [("qkv", tq), ("attn", ta), ("post", tp), ("copy", tc)] { timings.phase[k, default: 0] += Double(v) / 1e9 }
@@ -229,7 +295,7 @@ public final class DiTRunner {
         }
         timings.text = Date().timeIntervalSince(t1)
         // ---- 8 Euler steps over the fixed Turbo schedule
-        let ai = try imageAttention(T: T)
+        let ai = try imageAttention(T: T, chunks: Sp / C)
         let KT = ai["p0_attn", "b_k"], VT = ai["p0_attn", "c_v"]
         let (ic, isn) = cosSin(ang[L..<(L + S)], rows: Sp)
         var rng = GaussianRNG(seed: seed)
