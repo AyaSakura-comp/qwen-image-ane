@@ -52,21 +52,36 @@ func cosSin(_ ang: ArraySlice<[Double]>, rows n: Int) -> ([Float16], [Float16]) 
 }
 
 /// Weight-free attention of one query chunk against exactly T keys (no mask), compiled at runtime per prompt length.
+/// K comes PRE-TRANSPOSED as b_k [1, 32, 128, T] (written once per block by ktransMIL): with K as [T, 128] the ANE
+/// compiler transposes the whole K inside every chunk eval (24x per block); feeding K^T saves ~12% of attention time.
 func attentionMIL(C: Int, T: Int) -> String {
     let hdr = "program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3500.14.1\"}, {\"coremlc-version\", \"3500.32.1\"}})]\n{\n"
     return hdr + """
-        func p0_attn<ios18>(tensor<fp16, [1, 32, \(C), 128]> a_q, tensor<fp16, [1, 32, \(T), 128]> b_k, tensor<fp16, [1, 32, \(T), 128]> c_v) {
+        func p0_attn<ios18>(tensor<fp16, [1, 32, \(C), 128]> a_q, tensor<fp16, [1, 32, 128, \(T)]> b_k, tensor<fp16, [1, 32, \(T), 128]> c_v) {
             bool bF = const()[name = string("bF"), val = bool(false)];
-            bool bT = const()[name = string("bT"), val = bool(true)];
             int32 ax = const()[name = string("ax"), val = int32(-1)];
             tensor<int32, [4]> pm = const()[name = string("pm"), val = tensor<int32, [4]>([0, 2, 1, 3])];
             tensor<int32, [3]> sh = const()[name = string("sh"), val = tensor<int32, [3]>([1, \(C), 4096])];
-            tensor<fp16, [1, 32, \(C), \(T)]> s = matmul(transpose_x = bF, transpose_y = bT, x = a_q, y = b_k)[name = string("s")];
+            tensor<fp16, [1, 32, \(C), \(T)]> s = matmul(transpose_x = bF, transpose_y = bF, x = a_q, y = b_k)[name = string("s")];
             tensor<fp16, [1, 32, \(C), \(T)]> a = softmax(axis = ax, x = s)[name = string("a")];
             tensor<fp16, [1, 32, \(C), 128]> o = matmul(transpose_x = bF, transpose_y = bF, x = a, y = c_v)[name = string("o")];
             tensor<fp16, [1, \(C), 32, 128]> ot = transpose(perm = pm, x = o)[name = string("ot")];
             tensor<fp16, [1, \(C), 4096]> o_o = reshape(shape = sh, x = ot)[name = string("o_o")];
         } -> (o_o);
+    }
+
+    """
+}
+
+/// K transpose, once per block: a_k [1, 32, T, 128] (filled row-wise from p0_qkv) -> b_k [1, 32, 128, T].
+/// Its output shares the IOSurface of the attention program's b_k input (bindAll keys on name/shape/strides).
+func ktransMIL(T: Int) -> String {
+    let hdr = "program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3500.14.1\"}, {\"coremlc-version\", \"3500.32.1\"}})]\n{\n"
+    return hdr + """
+        func p0_ktrans<ios18>(tensor<fp16, [1, 32, \(T), 128]> a_k) {
+            tensor<int32, [4]> pm = const()[name = string("pm"), val = tensor<int32, [4]>([0, 1, 3, 2])];
+            tensor<fp16, [1, 32, 128, \(T)]> b_k = transpose(perm = pm, x = a_k)[name = string("b_k")];
+        } -> (b_k);
     }
 
     """
@@ -90,7 +105,7 @@ public final class DiTRunner {
     let pool = SurfacePool()
     let blocks: ProgramStream
     let txtIn: Program, imgIn: Program, final: Program, attnText: Program
-    var attnImage: [Int: Program] = [:]
+    var attnImage: [Int: (attn: Program, ktrans: Program)] = [:]
     let runtimeDir: URL
     public var timings = DiTTimings()
     public var shouldCancel: (() -> Bool)? = nil
@@ -122,18 +137,26 @@ public final class DiTRunner {
 
     public var blockCount: Int { blocks.names.count }
 
-    func imageAttention(T: Int) throws -> Program {
+    /// Image attention for T keys: the attention program (K^T input) plus the K-transpose program feeding it.
+    func imageAttention(T: Int) throws -> (attn: Program, ktrans: Program) {
         if let p = attnImage[T] { return p }
-        let name = "attn_c\(C)_t\(T)_nm"
+        let name = "attn_c\(C)_t\(T)_kt"
         try attentionMIL(C: C, T: T).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
         let e = ProgramEntry(name: name, mil: name + ".mil", bin: nil, procs: [ProcSpec(name: "p0_attn",
-            inputs: [TensorSpec(name: "a_q", shape: [1, NH, C, HD]), TensorSpec(name: "b_k", shape: [1, NH, T, HD]),
+            inputs: [TensorSpec(name: "a_q", shape: [1, NH, C, HD]), TensorSpec(name: "b_k", shape: [1, NH, HD, T]),
                      TensorSpec(name: "c_v", shape: [1, NH, T, HD])],
             outputs: [TensorSpec(name: "o_o", shape: [1, C, H])])], weightBytes: 0)
         let p = try Program(entry: e, dir: runtimeDir)
-        p.bindAll(pool)
-        attnImage[T] = p
-        return p
+        let kname = "ktrans_t\(T)"
+        try ktransMIL(T: T).write(to: runtimeDir.appendingPathComponent(kname + ".mil"), atomically: true, encoding: .utf8)
+        let ke = ProgramEntry(name: kname, mil: kname + ".mil", bin: nil, procs: [ProcSpec(name: "p0_ktrans",
+            inputs: [TensorSpec(name: "a_k", shape: [1, NH, T, HD])],
+            outputs: [TensorSpec(name: "b_k", shape: [1, NH, HD, T])])], weightBytes: 0)
+        let k = try Program(entry: ke, dir: runtimeDir)
+        p.bindAll(pool); k.bindAll(pool)
+        precondition(p["p0_attn", "b_k"].f16 == k["p0_ktrans", "b_k"].f16, "ktrans output must share the attention b_k surface")
+        attnImage[T] = (p, k)
+        return (p, k)
     }
 
     func setMod(_ p: Program, row: Int) {
@@ -146,10 +169,11 @@ public final class DiTRunner {
     }
 
     /// One block over all rows of x (chunks of C). K/V of the first kvRows rows go to keys/values from row k0.
-    func layer(_ p: Program, x: inout [Float16], cos: [Float16], sin: [Float16], attn: Program, k0: Int, kvRows: Int,
-               mask: [Float16]?, maskCols: Int) throws {
+    /// ktrans: image path - K rows go to ktrans a_k and are transposed into the attention's b_k once per block.
+    func layer(_ p: Program, x: inout [Float16], cos: [Float16], sin: [Float16], attn: Program, ktrans: Program? = nil,
+               k0: Int, kvRows: Int, mask: [Float16]?, maskCols: Int) throws {
         let n = x.count / (C * H)
-        let KT = attn["p0_attn", "b_k"], VT = attn["p0_attn", "c_v"]
+        let KT = ktrans?["p0_ktrans", "a_k"] ?? attn["p0_attn", "b_k"], VT = attn["p0_attn", "c_v"]
         precondition(KT.contiguous && VT.contiguous)
         let T = KT.spec.shape[2]
         var qs = [Float16](repeating: 0, count: n * NH * C * HD)
@@ -172,6 +196,11 @@ public final class DiTRunner {
             }
             qs.withUnsafeMutableBufferPointer { qkvQ.read($0.baseAddress! + c * NH * C * HD) }
             t1 = tick(); tc += t1 - t0
+        }
+        if let ktrans {
+            let t0 = tick()
+            try ktrans.eval("p0_ktrans")
+            ta += tick() - t0
         }
         for c in 0..<n {
             var t0 = tick()
@@ -229,8 +258,8 @@ public final class DiTRunner {
         }
         timings.text = Date().timeIntervalSince(t1)
         // ---- 8 Euler steps over the fixed Turbo schedule
-        let ai = try imageAttention(T: T)
-        let KT = ai["p0_attn", "b_k"], VT = ai["p0_attn", "c_v"]
+        let (ai, akt) = try imageAttention(T: T)
+        let KT = akt["p0_ktrans", "a_k"], VT = ai["p0_attn", "c_v"]
         let (ic, isn) = cosSin(ang[L..<(L + S)], rows: Sp)
         var rng = GaussianRNG(seed: seed)
         var lat = rng.normals(S * 64)
@@ -255,7 +284,7 @@ public final class DiTRunner {
                     txtKV[b].0.withUnsafeBufferPointer { _ = memcpy(KT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
                     txtKV[b].1.withUnsafeBufferPointer { _ = memcpy(VT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
                 }
-                try layer(p, x: &x, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0)
+                try layer(p, x: &x, cos: ic, sin: isn, attn: ai, ktrans: akt, k0: L, kvRows: S, mask: nil, maskCols: 0)
                 blocks.done(b)
                 progress?("step \(i + 1)/\(nsteps)", (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps))
             }
