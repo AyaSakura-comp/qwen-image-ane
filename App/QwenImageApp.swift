@@ -118,7 +118,35 @@ final class GeneratorModel: ObservableObject {
         note(String(format: "installed %d bundled model files (%.2f GB, cloned)", n, Double(bytes) / 1e9))
     }
 
+    /// Bytes under a directory (diagnostics).
+    func duBytes(_ u: URL) -> Int {
+        var n = 0
+        if let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) {
+            for case let f as URL in e { n += (try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize ?? 0) ?? 0 }
+        }
+        return n
+    }
+
+    /// Disk use of the app's own folders, and cleanup of compile leftovers in tmp (source copies written for aned;
+    /// a compiled program loads from aned's cache without them).
+    func diskReport(clean: Bool) {
+        let fm = FileManager.default
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+        let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        var parts = [("tmp", tmp), ("Documents", docs), ("Library", lib)].map { String(format: "%@ %.2f GB", $0.0, Double(duBytes($0.1)) / 1e9) }
+        if let b = bundleModels { parts.append(String(format: "bundle models %.2f GB", Double(duBytes(b)) / 1e9)) }
+        note("disk: " + parts.joined(separator: ", "))
+        if clean {
+            var freed = 0
+            for sub in (try? fm.contentsOfDirectory(atPath: tmp.path)) ?? [] {
+                let u = tmp.appendingPathComponent(sub); freed += duBytes(u); try? fm.removeItem(at: u)
+            }
+            if freed > 1_000_000 { note(String(format: "cleaned %.2f GB of tmp compile leftovers", Double(freed) / 1e9)) }
+        }
+    }
+
     func onLaunch() {
+        diskReport(clean: !ProcessInfo.processInfo.arguments.contains("--keep-tmp"))
         try? FileManager.default.createDirectory(at: docsModels, withIntermediateDirectories: true)
         installBundledModels()
         if modelsPresent, let p = try? ANEPreparer(modelsDir: modelsDir, stateDir: stateDir), let r = p.lastReport {
@@ -136,7 +164,43 @@ final class GeneratorModel: ObservableObject {
         if let i = a.firstIndex(of: "--prompt"), i + 1 < a.count { prompt = a[i + 1] }
         exitAfter = a.contains("--exit-after")
         note("launch: \(storageLine())")
-        if a.contains("--purge") {
+        if a.contains("--probe") {
+            // compile cost (free-space delta) and per-720p-block eval time of each program in Documents/models/probe_a16
+            let dir = docsModels.appendingPathComponent("probe_a16")
+            JobRunner.thread { [weak self] in
+                guard let self, let m = try? StageManifest(dir: dir) else { return }
+                for name in m.programs.keys.sorted() {
+                    let e = m.programs[name]!
+                    guard let mil = try? String(contentsOf: dir.appendingPathComponent(e.mil), encoding: .utf8),
+                          let b = e.bin, let w = try? Data(contentsOf: dir.appendingPathComponent(b), options: .alwaysMapped) else { continue }
+                    let h = ANEProgramHashes(mil: mil, weights: w)
+                    ANEPurgeCompiled(mil: mil, hashes: h)
+                    Thread.sleep(forTimeInterval: 1)
+                    let f0 = self.freeBytes(), t0 = Date()
+                    var line = name
+                    do {
+                        let p = try Program(entry: e, dir: dir)
+                        let tc = Date().timeIntervalSince(t0)
+                        Thread.sleep(forTimeInterval: 2)
+                        let f1 = self.freeBytes()
+                        line += String(format: ": weights %.0f MB, compiled +%.0f MB, compile %.1fs;", Double(w.count) / 1e6, Double(f0 - f1) / 1e6, tc)
+                        for pr in e.procs {
+                            let C = pr.inputs[0].shape[1], n = 3072 / max(C, 1)
+                            try p.eval(pr.name)
+                            var best = 1e9
+                            for _ in 0..<3 {
+                                let t = Date(); for _ in 0..<n { try p.eval(pr.name) }; best = min(best, Date().timeIntervalSince(t))
+                            }
+                            line += String(format: " %@ %.1f ms (%dx%d)", pr.name, best * 1e3, n, C)
+                        }
+                    } catch { line += " ERROR \(error.localizedDescription)" }
+                    ANEPurgeCompiled(mil: mil, hashes: h)
+                    Task { @MainActor in self.note("QIMG_PROBE " + line) }
+                }
+                Task { @MainActor in self.note("QIMG_PROBE done; \(self.storageLine())"); if self.exitAfter { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) } } }
+            }
+        }
+        else if a.contains("--purge") {
             let dir = modelsDir
             JobRunner.thread { [weak self] in
                 let r = ANEPreparer.purgeAll(modelsDir: dir)
@@ -152,6 +216,10 @@ final class GeneratorModel: ObservableObject {
         else if a.contains("--prepare") { prepare(thenGenerate: a.contains("--auto-generate")) }
         else if a.contains("--auto-generate") { generate() }
         else { checkCache(exitWhenDone: false) }
+    }
+
+    func freeBytes() -> Int64 {
+        Int64((try? docs.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity) ?? 0)
     }
 
     func storageLine() -> String {
@@ -218,13 +286,19 @@ final class GeneratorModel: ObservableObject {
             do {
                 let prep = try ANEPreparer(modelsDir: dir, stateDir: st)
                 var lastName = ""
-                let r = try prep.prepare(deleteWeights: !keepWeights, shouldCancel: { job.cancelled }) { i, n, name in
+                // never fill the phone: stop compiling when free space drops under 2.5 GB (aned's compiled programs on the A16
+                // take ~2-3x the LUT4 weight size, and a full disk makes ANECCompile fail and iOS purge the cache)
+                let lowSpace: () -> Bool = {
+                    let v = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityKey])
+                    return Int64(v?.volumeAvailableCapacity ?? 0) < 2_500_000_000
+                }
+                let r = try prep.prepare(deleteWeights: !keepWeights, shouldCancel: { job.cancelled || lowSpace() }) { i, n, name in
                     let f = Double(i) / Double(max(n, 1))
                     job.report(title: "Preparing Neural Engine", stage: "\(i)/\(n) \(name)", fraction: f)
                     Task { @MainActor in
                         guard let self else { return }
                         self.stage = "\(i)/\(n) \(name)"; self.fraction = f
-                        if name != lastName, i % 8 == 0 || i == n { lastName = name; self.note(String(format: "prepare %d/%d (t=%.0fs)", i, n, Date().timeIntervalSince(self.started))) }
+                        if name != lastName { lastName = name; self.note(String(format: "prepare %d/%d %@ (t=%.0fs) free %.2f GB", i, n, name, Date().timeIntervalSince(self.started), Double(self.freeBytes()) / 1e9)) }
                     }
                 }
                 Task { @MainActor in

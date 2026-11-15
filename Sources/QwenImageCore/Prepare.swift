@@ -138,3 +138,7 @@ public func ANEProgramHashes(mil: String, weights: Data?) -> [String: Any] {
 
 /// Number of real ANE compiles in this process (cache misses).
 public var aneCompileCount: Int { Int(ane_rt_compile_count()) }
+
+/// Remove one compiled program from aned's cache (YES when it is gone afterwards).
+@discardableResult
+public func ANEPurgeCompiled(mil: String, hashes: [String: Any]) -> Bool { ANEProgram.purgeCompiledMIL(mil, hashes: hashes) }
