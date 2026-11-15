@@ -72,7 +72,13 @@ func attentionMIL(C: Int, T: Int) -> String {
     """
 }
 
-public struct DiTTimings { public var load = 0.0, text = 0.0, denoise = 0.0, perStep: [Double] = [] }
+public struct DiTTimings {
+    public var load = 0.0, text = 0.0, denoise = 0.0, perStep: [Double] = []
+    /// per-phase seconds inside the image blocks (QIMG_PROFILE=1): qkv, attn, post, copy
+    public var phase: [String: Double] = [:]
+}
+let QIMG_PROFILE = ProcessInfo.processInfo.environment["QIMG_PROFILE"] != nil
+@inline(__always) func tick() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 
 /// Qwen-Image-2.1 DiT on the ANE: 32 block programs (p0_qkv / p1_post), txt_in / img_in / final, shared attention.
 public final class DiTRunner {
@@ -148,11 +154,15 @@ public final class DiTRunner {
         let T = KT.spec.shape[2]
         var qs = [Float16](repeating: 0, count: n * NH * C * HD)
         let qkvK = p["p0_qkv", "o0_k"], qkvV = p["p0_qkv", "o1_v"], qkvQ = p["p0_qkv", "o2_q"]
+        var tq: UInt64 = 0, ta: UInt64 = 0, tp: UInt64 = 0, tc: UInt64 = 0
         for c in 0..<n {
+            var t0 = tick()
             x.withUnsafeBufferPointer { p["p0_qkv", "a_x"].write($0.baseAddress! + c * C * H) }
             cos.withUnsafeBufferPointer { p["p0_qkv", "d_cos"].write($0.baseAddress! + c * C * HD) }
             sin.withUnsafeBufferPointer { p["p0_qkv", "e_sin"].write($0.baseAddress! + c * C * HD) }
+            var t1 = tick(); tc += t1 - t0
             try p.eval("p0_qkv")
+            t0 = tick(); tq += t0 - t1
             let nr = min(C, kvRows - c * C)
             if nr > 0 {
                 for h in 0..<NH {
@@ -161,15 +171,25 @@ public final class DiTRunner {
                 }
             }
             qs.withUnsafeMutableBufferPointer { qkvQ.read($0.baseAddress! + c * NH * C * HD) }
+            t1 = tick(); tc += t1 - t0
         }
         for c in 0..<n {
+            var t0 = tick()
             qs.withUnsafeBufferPointer { attn["p0_attn", "a_q"].write($0.baseAddress! + c * NH * C * HD) }
             if let mask { mask.withUnsafeBufferPointer { attn["p0_attn", "j_mask"].write($0.baseAddress! + c * C * maskCols) } }
+            var t1 = tick(); tc += t1 - t0
             try attn.eval("p0_attn")
+            t0 = tick(); ta += t0 - t1
             x.withUnsafeBufferPointer { p["p1_post", "a_x"].write($0.baseAddress! + c * C * H) }
             p["p1_post", "b_o"].write(attn["p0_attn", "o_o"].f16)
+            t1 = tick(); tc += t1 - t0
             try p.eval("p1_post")
+            t0 = tick(); tp += t0 - t1
             x.withUnsafeMutableBufferPointer { p["p1_post", "o_x"].read($0.baseAddress! + c * C * H) }
+            tc += tick() - t0
+        }
+        if QIMG_PROFILE && mask == nil {
+            for (k, v) in [("qkv", tq), ("attn", ta), ("post", tp), ("copy", tc)] { timings.phase[k, default: 0] += Double(v) / 1e9 }
         }
     }
 

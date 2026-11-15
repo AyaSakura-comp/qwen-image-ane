@@ -63,6 +63,7 @@ public final class QwenImagePipeline {
         t["denoise"] = dit.timings.denoise
         t["block_loads"] = dit.blockLoadSeconds
         for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
+        for (k, v) in dit.timings.phase { t["phase_" + k] = v }
         dit.release()
         progress?("VAE decoder", 0.94)
         let tv = Date()
