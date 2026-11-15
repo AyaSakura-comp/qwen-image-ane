@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var model: GeneratorModel
     @State private var showLog = false
+    @State private var confirmCancel = false
 
     var body: some View {
         NavigationStack {
@@ -50,7 +51,11 @@ struct ContentView: View {
                                         Label("Keeps running if you switch apps", systemImage: "arrow.up.forward.app").font(.caption2)
                                     }
                                     Spacer()
-                                    Button("Cancel", role: .destructive) { model.cancel() }.font(.caption)
+                                    Button("Cancel", role: .destructive) { confirmCancel = true }.font(.caption)
+                                        .confirmationDialog("Stop generating?", isPresented: $confirmCancel, titleVisibility: .visible) {
+                                            Button("Stop", role: .destructive) { model.cancel() }
+                                            Button("Keep going", role: .cancel) {}
+                                        }
                                 }.foregroundStyle(.secondary)
                             }
                         }

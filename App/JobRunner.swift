@@ -26,6 +26,8 @@ final class BackgroundJob {
     private var lastUpdate = Date.distantPast
     private let lock = NSLock()
     private var _cancelled = false
+    /// set when iOS ended the background task (not the user)
+    var expired = false
     var cancelled: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _cancelled }
         set { lock.lock(); _cancelled = newValue; lock.unlock() }
@@ -75,7 +77,7 @@ final class JobRunner {
             let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { task in
                 guard let t = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
                 let job = BackgroundJob(task: t)
-                t.expirationHandler = { job.cancelled = true }
+                t.expirationHandler = { job.expired = true; job.cancelled = true }
                 onMode(true)
                 JobRunner.thread { work(job) }
             }

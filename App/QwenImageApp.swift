@@ -368,7 +368,10 @@ final class GeneratorModel: ObservableObject {
             } catch {
                 Task { @MainActor in
                     guard let self else { return }
-                    self.note("ERROR \(error.localizedDescription)")
+                    let cancelled = error.localizedDescription.contains("cancelled")
+                    self.note(cancelled ? (!job.expired ? "Cancelled (Cancel was tapped)" : "Stopped by iOS (background time ran out) — open the app and tap Generate again")
+                                        : "ERROR \(error.localizedDescription)")
+                    if cancelled { self.stage = !job.expired ? "Cancelled" : "Stopped by iOS" }
                     self.end(job, success: false)
                 }
             }
