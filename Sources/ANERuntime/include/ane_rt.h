@@ -49,7 +49,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 /// Allocates a CPU-mapped IOSurface usable as an ANE input/output (caller owns it: CFRelease).
-IOSurfaceRef ane_rt_make_surface(size_t bytes, void * _Nullable * _Nonnull ptr);
+IOSurfaceRef ane_rt_make_surface(size_t bytes, void * _Nullable * _Nonnull ptr) CF_RETURNS_RETAINED;
 
 /// Number of in-memory compiles performed by this process.
 int ane_rt_compile_count(void);

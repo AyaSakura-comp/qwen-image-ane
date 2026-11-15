@@ -9,3 +9,6 @@ out/
 __pycache__/
 *.pyc
 Tools/probe/qprobe
+QwenImageANE.xcodeproj/
+.swiftpm/
+build/device/

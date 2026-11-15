@@ -1,0 +1,5 @@
+module ANERuntime {
+    header "ane_rt.h"
+    header "qa_bridge.h"
+    export *
+}

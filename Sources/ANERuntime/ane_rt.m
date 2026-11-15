@@ -139,9 +139,12 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
     NSString *hx = ((id(*)(id, SEL))objc_msgSend)(mdl, @selector(hexStringIdentifier));
     NSString *td = [NSTemporaryDirectory() stringByAppendingPathComponent:hx];
     NSFileManager *fm = NSFileManager.defaultManager;
-    [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil];
-    [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:NO];
-    if (weights) [weights writeToFile:[td stringByAppendingPathComponent:@"weights/weight.bin"] atomically:NO];
+    // Source files are only needed to compile; a cached program (td/data) loads without them.
+    void (^writeSources)(void) = ^{
+        [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil];
+        [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:NO];
+        if (weights) [weights writeToFile:[td stringByAppendingPathComponent:@"weights/weight.bin"] atomically:NO];
+    };
 
     NSError *e = nil;
     double t0 = now_s();
@@ -152,6 +155,7 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
     }
     BOOL ok = YES;
     if (!cached) {
+        writeSources();
         ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(mdl, @selector(compileWithQoS:options:error:), 21, @{}, &e);
         gCompileCount++;
     }
@@ -161,6 +165,7 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
     if (!ok && cached) {
         // Stale cache entry: compile for real and retry.
         e = nil;
+        writeSources();
         ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(mdl, @selector(compileWithQoS:options:error:), 21, @{}, &e);
         gCompileCount++;
         if (ok) ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(mdl, @selector(loadWithQoS:options:error:), 21, @{}, &e);
@@ -173,6 +178,10 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
         @try { attrs = ((id(*)(id, SEL))objc_msgSend)(mdl, @selector(modelAttributes)); } @catch (id ex) {}
         NSLog(@"ANE model attributes: %@", attrs);
     }
+    // The compiled program (`data`) in td is aned's cache for this model hash: keep it, but the weight copy is no
+    // longer needed once compiled + loaded (halves the disk footprint; set ANE_RT_KEEP_WEIGHTS to keep it).
+    if (weights && !getenv("ANE_RT_KEEP_WEIGHTS"))
+        [fm removeItemAtPath:[td stringByAppendingPathComponent:@"weights/weight.bin"] error:nil];
     p->_compileSeconds = t1 - t0;
     p->_loadSeconds = t2 - t1;
     p->_model = mdl;
@@ -280,6 +289,6 @@ IOSurfaceRef ane_rt_make_surface(size_t bytes, void **ptr) {
         NSError *e = nil;
         ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(_model, @selector(unloadWithQoS:error:), 21, &e);
     }
-    if (_tmpDir) [NSFileManager.defaultManager removeItemAtPath:_tmpDir error:nil];
+    // _tmpDir holds the compiled program (aned cache): keep it for the next load.
 }
 @end

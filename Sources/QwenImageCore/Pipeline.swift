@@ -1,0 +1,71 @@
+import Foundation
+import CoreGraphics
+
+/// Text-to-image with Qwen-Image-2.1-Turbo, every network on the Apple Neural Engine.
+/// models/qimage.json names the stage directories (te_lut8, dit_lut8, vae_lut8).
+public final class QwenImagePipeline {
+    public struct Options {
+        public var width = 1632, height = 1088
+        public var seed: UInt64 = 42
+        /// Keep all programs of a stage loaded (needs ~7.5 GB free: Macs). false = stream programs (iPhone).
+        public var resident = false
+        public var prefetch = 2
+        public init() {}
+    }
+
+    public struct Result {
+        public let rgba: [Float]      // [4, H, W] in [-1, 1]
+        public let latents: [Float]
+        public let width: Int, height: Int
+        public let timings: [String: Double]
+        public let promptTokens: Int
+    }
+
+    public let root: URL
+    let teDir: URL, ditDir: URL, vaeDir: URL
+    public let runtimeDir: URL
+
+    public init(modelsDir: URL, runtimeDir: URL) throws {
+        root = modelsDir
+        self.runtimeDir = runtimeDir
+        let cfgData = try Data(contentsOf: modelsDir.appendingPathComponent("qimage.json"))
+        let cfg = (try JSONSerialization.jsonObject(with: cfgData) as? [String: Any]) ?? [:]
+        teDir = modelsDir.appendingPathComponent(cfg["te"] as? String ?? "te_lut8")
+        ditDir = modelsDir.appendingPathComponent(cfg["dit"] as? String ?? "dit_lut8")
+        vaeDir = modelsDir.appendingPathComponent(cfg["vae"] as? String ?? "vae_lut8")
+    }
+
+    /// progress(stage, fraction 0...1 of the whole job)
+    public func generate(prompt: String, options o: Options, progress: ((String, Double) -> Void)? = nil) throws -> Result {
+        guard o.width % 16 == 0, o.height % 16 == 0 else { throw QIError.input("width/height must be multiples of 16") }
+        var t: [String: Double] = [:]
+        let T0 = Date()
+        // stage weights in the progress bar: text 0.08, DiT 0.86, VAE 0.06
+        progress?("Loading text encoder", 0)
+        let te = try TextEncoder(dir: teDir)
+        let (emb, L, tte) = try te.encode(prompt, resident: o.resident) { i, n in
+            progress?("Text encoder \(i)/\(n)", 0.08 * Double(i) / Double(n))
+        }
+        t["text_encoder"] = tte
+        progress?("Loading diffusion transformer", 0.08)
+        let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,
+                                runtimeDir: runtimeDir.appendingPathComponent("dit"))
+        t["dit_load"] = dit.timings.load
+        let lat = try dit.run(emb: emb, L: L, width: o.width, height: o.height, seed: o.seed) { s, f in
+            progress?(s, 0.08 + 0.86 * f)
+        }
+        t["dit_text"] = dit.timings.text
+        t["denoise"] = dit.timings.denoise
+        t["block_loads"] = dit.blockLoadSeconds
+        for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
+        dit.release()
+        progress?("VAE decoder", 0.94)
+        let tv = Date()
+        let vae = try VAEDecoder(dir: vaeDir)
+        let img = try vae.decode(lat: lat, width: o.width, height: o.height) { f in progress?("VAE decoder", 0.94 + 0.06 * f) }
+        t["vae"] = Date().timeIntervalSince(tv)
+        t["total"] = Date().timeIntervalSince(T0)
+        progress?("Done", 1)
+        return Result(rgba: img, latents: lat, width: o.width, height: o.height, timings: t, promptTokens: L)
+    }
+}
