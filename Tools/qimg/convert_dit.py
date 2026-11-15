@@ -24,7 +24,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import GGUF, DIT_GGUF, MODELS, SIGMAS  # noqa: E402
-from mil import Weights, Fn, program_text  # noqa: E402
+from mil import Weights, Fn, program_text, ty  # noqa: E402
 
 H, NH, HD, NL, F = 4096, 32, 128, 32, 12288
 PX = "model.diffusion_model."
@@ -56,49 +56,93 @@ RMS_PRESCALE = 1 / 16
 
 
 def qkv_fn_fast(fn, C):
-    s4, st = [1, C, NH, HD], [1, NH, C, HD]
-    xm = fn.mul(fn.layer_norm("a_x", [-1], 1e-6, [1, C, H]), "f_s1", [1, C, H])
-    lk, lv, lq = fn.split(fn.linear(xm, "wkvq", [1, C, 3 * H]), -1, [H, H, H], [[1, C, H]] * 3)
-    for t, nw, out in ((lk, "nk", "o0_k"), (lq, "nq", "o2_q")):
-        t = fn.rms_norm_rsq(fn.reshape(t, s4), s4, weight=nw, prescale=RMS_PRESCALE)
-        fn.transpose(fn.rope_half(t, s4, "d_cos", "e_sin"), [0, 2, 1, 3], st, name=out)
-    fn.transpose(fn.reshape(lv, s4), [0, 2, 1, 3], st, name="o1_v")
+    n = _nsub(C); c = C // n
+    s4, st = [1, c, NH, HD], [1, NH, c, HD]
+    res = {"o0_k": [], "o1_v": [], "o2_q": []}
+    for ax, cs, sn in zip(_pieces(fn, "a_x", 1, [1, C, H], n), _pieces(fn, "d_cos", 1, [1, C, 1, HD], n),
+                          _pieces(fn, "e_sin", 1, [1, C, 1, HD], n)):
+        xm = fn.mul(fn.layer_norm(ax, [-1], 1e-6, [1, c, H]), "f_s1", [1, c, H])
+        lk, lv, lq = fn.split(fn.linear(xm, "wkvq", [1, c, 3 * H]), -1, [H, H, H], [[1, c, H]] * 3)
+        for t, nw, out in ((lk, "nk", "o0_k"), (lq, "nq", "o2_q")):
+            t = fn.rms_norm_rsq(fn.reshape(t, s4), s4, weight=nw, prescale=RMS_PRESCALE)
+            res[out].append(fn.transpose(fn.rope_half(t, s4, cs, sn), [0, 2, 1, 3], st, name=out if n == 1 else None))
+        res["o1_v"].append(fn.transpose(fn.reshape(lv, s4), [0, 2, 1, 3], st, name="o1_v" if n == 1 else None))
     for o in ("o0_k", "o1_v", "o2_q"):
+        if n > 1:
+            fn.concat(res[o], 2, [1, NH, C, HD], name=o)
         fn.output(o)
 
 
 def post_fn_fast(fn, C):
-    o = fn.mul(fn.linear("b_o", "wo", [1, C, H]), "g_g1", [1, C, H])
-    x1 = fn.add("a_x", o, [1, C, H])
-    xm = fn.mul(fn.layer_norm(x1, [-1], 1e-6, [1, C, H]), "h_s2", [1, C, H])
-    gt, up = fn.split(fn.linear(xm, "wgu", [1, C, 2 * F]), -1, [F, F], [[1, C, F]] * 2)
-    m = fn.mul(fn.linear(fn.mul(fn.silu(gt, [1, C, F]), up, [1, C, F]), "wd", [1, C, H]), "i_g2", [1, C, H])
-    fn.add(x1, m, [1, C, H], name="o_x")
+    n = _nsub(C); c = C // n
+    outs = []
+    for ax, bo in zip(_pieces(fn, "a_x", 1, [1, C, H], n), _pieces(fn, "b_o", 1, [1, C, H], n)):
+        o = fn.mul(fn.linear(bo, "wo", [1, c, H]), "g_g1", [1, c, H])
+        x1 = fn.add(ax, o, [1, c, H])
+        xm = fn.mul(fn.layer_norm(x1, [-1], 1e-6, [1, c, H]), "h_s2", [1, c, H])
+        gt, up = fn.split(fn.linear(xm, "wgu", [1, c, 2 * F]), -1, [F, F], [[1, c, F]] * 2)
+        m = fn.mul(fn.linear(fn.mul(fn.silu(gt, [1, c, F]), up, [1, c, F]), "wd", [1, c, H]), "i_g2", [1, c, H])
+        outs.append(fn.add(x1, m, [1, c, H], name="o_x" if n == 1 else None))
+    if n > 1:
+        fn.concat(outs, 1, [1, C, H], name="o_x")
     fn.output("o_x")
 
 
+# SUB: token rows per sub-chunk inside a procedure. The chunk's rows are split along the sequence axis and each piece
+# runs the whole procedure body separately (outputs concatenated): same I/O, bit-identical results, but on the M4 ANE
+# 64-row pieces run p1_post ~1.9x and p0_qkv ~1.6x faster than one 128-row body (the 128-row FFN intermediates
+# [128, 12288] seem to fall off the fast on-chip path). 0 = no split. See Tools/bench/layout_conv.py (exp/layout-conv).
+SUB = int(os.environ.get("QIMG_DIT_SUB", "64"))
+
+
+def _pieces(fn, x, axis, shape, n):
+    if n == 1:
+        return [x]
+    part = list(shape); part[axis] //= n
+    ax, ns = fn.int1(axis), fn.int1(n)
+    names = [fn._v("p") for _ in range(n)]
+    decl = ", ".join(f"{ty(part)} {nm}" for nm in names)
+    fn.line(f'{decl} = split(axis = {ax}, num_splits = {ns}, x = {x})[name = string("{names[0]}")];')
+    return names
+
+
+def _nsub(C):
+    return C // SUB if SUB and C > SUB and C % SUB == 0 else 1
+
+
 def qkv_fn(fn, C):
-    s4, st = [1, C, NH, HD], [1, NH, C, HD]
-    xm = fn.mul(fn.layer_norm("a_x", [-1], 1e-6, [1, C, H]), "f_s1", [1, C, H])
-    for w, nw, out, rope in (("wk", "nk", "o0_k", True), ("wq", "nq", "o2_q", True), ("wv", None, "o1_v", False)):
-        t = fn.reshape(fn.linear(xm, w, [1, C, H]), s4)
-        if nw:
-            t = fn.rms_norm(t, s4, weight=nw)
-        if rope:
-            t = fn.rope_half(t, s4, "d_cos", "e_sin")
-        fn.transpose(t, [0, 2, 1, 3], st, name=out)
+    n = _nsub(C); c = C // n
+    s4, st = [1, c, NH, HD], [1, NH, c, HD]
+    res = {"o0_k": [], "o1_v": [], "o2_q": []}
+    for ax, cs, sn in zip(_pieces(fn, "a_x", 1, [1, C, H], n), _pieces(fn, "d_cos", 1, [1, C, 1, HD], n),
+                          _pieces(fn, "e_sin", 1, [1, C, 1, HD], n)):
+        xm = fn.mul(fn.layer_norm(ax, [-1], 1e-6, [1, c, H]), "f_s1", [1, c, H])
+        for w, nw, out, rope in (("wk", "nk", "o0_k", True), ("wq", "nq", "o2_q", True), ("wv", None, "o1_v", False)):
+            t = fn.reshape(fn.linear(xm, w, [1, c, H]), s4)
+            if nw:
+                t = fn.rms_norm(t, s4, weight=nw)
+            if rope:
+                t = fn.rope_half(t, s4, cs, sn)
+            res[out].append(fn.transpose(t, [0, 2, 1, 3], st, name=out if n == 1 else None))
     for o in ("o0_k", "o1_v", "o2_q"):
+        if n > 1:
+            fn.concat(res[o], 2, [1, NH, C, HD], name=o)
         fn.output(o)
 
 
 def post_fn(fn, C):
-    o = fn.mul(fn.linear("b_o", "wo", [1, C, H]), "g_g1", [1, C, H])
-    x1 = fn.add("a_x", o, [1, C, H])
-    xm = fn.mul(fn.layer_norm(x1, [-1], 1e-6, [1, C, H]), "h_s2", [1, C, H])
-    gt = fn.linear(xm, "wg", [1, C, F])
-    up = fn.linear(xm, "wu", [1, C, F])
-    m = fn.mul(fn.linear(fn.mul(fn.silu(gt, [1, C, F]), up, [1, C, F]), "wd", [1, C, H]), "i_g2", [1, C, H])
-    fn.add(x1, m, [1, C, H], name="o_x")
+    n = _nsub(C); c = C // n
+    outs = []
+    for ax, bo in zip(_pieces(fn, "a_x", 1, [1, C, H], n), _pieces(fn, "b_o", 1, [1, C, H], n)):
+        o = fn.mul(fn.linear(bo, "wo", [1, c, H]), "g_g1", [1, c, H])
+        x1 = fn.add(ax, o, [1, c, H])
+        xm = fn.mul(fn.layer_norm(x1, [-1], 1e-6, [1, c, H]), "h_s2", [1, c, H])
+        gt = fn.linear(xm, "wg", [1, c, F])
+        up = fn.linear(xm, "wu", [1, c, F])
+        m = fn.mul(fn.linear(fn.mul(fn.silu(gt, [1, c, F]), up, [1, c, F]), "wd", [1, c, H]), "i_g2", [1, c, H])
+        outs.append(fn.add(x1, m, [1, c, H], name="o_x" if n == 1 else None))
+    if n > 1:
+        fn.concat(outs, 1, [1, C, H], name="o_x")
     fn.output("o_x")
 
 
@@ -257,7 +301,9 @@ if __name__ == "__main__":
     ap.add_argument("--blocks", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--quant", default=None, help="GPTQ-LUT dir (models/quant/dit_gptqN) instead of plain k-means")
+    ap.add_argument("--sub", type=int, default=SUB, help="rows per sub-chunk inside the block procedures (0 = off)")
     a = ap.parse_args()
+    SUB = a.sub
     sizes = [int(s) for s in a.sizes.split(",")]
     out = a.out or os.path.join(MODELS, "ane", f"dit_lut{a.bits}")
     os.makedirs(out, exist_ok=True)
