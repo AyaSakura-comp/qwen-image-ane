@@ -5,6 +5,9 @@
 
 > 使用私有 API，不能上 App Store；僅供個人裝置使用。
 
+## Prompt 擴寫（Gemma 4 E2B，ANE）
+短 prompt 先交給 Gemma 4 E2B（引擎取自 komorebi-ios，同樣直接跑在 ANE 上），依 Qwen-Image 官方的 prompt 改寫指令（`prompt_utils.py` 的 polish_prompt，加上二次元角色描寫規則）補齊人物、服裝、表情、場景、光線與構圖，再交給生圖模型。iPhone 上擴寫約 6 秒；第一次要在手機上編譯約 100 秒，之後 2 秒載入。App 裡可開關，CLI 用 `qimg --enhance`。例如「兔娘在海邊」不擴寫時會畫成一隻動物，擴寫後才是二次元兔耳少女。
+
 ## 結構
 
 | 路徑 | 內容 |
