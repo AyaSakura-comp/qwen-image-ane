@@ -150,6 +150,7 @@ final class GeneratorModel: ObservableObject {
     }
 
     func onLaunch() {
+        if ProcessInfo.processInfo.arguments.contains("--profile") { setenv("QIMG_PROFILE", "1", 1) }
         diskReport(clean: !ProcessInfo.processInfo.arguments.contains("--keep-tmp"))
         try? FileManager.default.createDirectory(at: docsModels, withIntermediateDirectories: true)
         installBundledModels()
@@ -175,10 +176,14 @@ final class GeneratorModel: ObservableObject {
                 guard let self, let m = try? StageManifest(dir: dir) else { return }
                 for name in m.programs.keys.sorted() {
                     let e = m.programs[name]!
-                    guard let mil = try? String(contentsOf: dir.appendingPathComponent(e.mil), encoding: .utf8),
-                          let b = e.bin, let w = try? Data(contentsOf: dir.appendingPathComponent(b), options: .alwaysMapped) else { continue }
+                    guard let mil = try? String(contentsOf: dir.appendingPathComponent(e.mil), encoding: .utf8) else { continue }
+                    let w = e.bin.flatMap { try? Data(contentsOf: dir.appendingPathComponent($0), options: .alwaysMapped) }
+                    if e.bin != nil && w == nil { continue }
                     let h = ANEProgramHashes(mil: mil, weights: w)
-                    ANEPurgeCompiled(mil: mil, hashes: h)
+                    // never purge a program the real pack uses (an identical probe would share its cache entry)
+                    let inPack = (try? ANEPreparer(modelsDir: self.modelsDir, stateDir: self.stateDir))?.items
+                        .contains { ($0.entry.hashes?["hex"] as? String) == (h["hex"] as? String) } ?? false
+                    if !inPack { ANEPurgeCompiled(mil: mil, hashes: h) }
                     Thread.sleep(forTimeInterval: 1)
                     let f0 = self.freeBytes(), t0 = Date()
                     var line = name
@@ -187,9 +192,10 @@ final class GeneratorModel: ObservableObject {
                         let tc = Date().timeIntervalSince(t0)
                         Thread.sleep(forTimeInterval: 2)
                         let f1 = self.freeBytes()
-                        line += String(format: ": weights %.0f MB, compiled +%.0f MB, compile %.1fs;", Double(w.count) / 1e6, Double(f0 - f1) / 1e6, tc)
+                        line += String(format: ": weights %.0f MB, compiled +%.0f MB, compile %.1fs;", Double(w?.count ?? 0) / 1e6, Double(f0 - f1) / 1e6, tc)
                         for pr in e.procs {
-                            let C = pr.inputs[0].shape[1], n = 3072 / max(C, 1)
+                            let C = pr.inputs[0].shape[1]
+                            let n = name.components(separatedBy: "__n").count > 1 ? Int(name.components(separatedBy: "__n").last!) ?? 1 : 3072 / max(C, 1)
                             try p.eval(pr.name)
                             var best = 1e9
                             for _ in 0..<3 {
@@ -198,7 +204,7 @@ final class GeneratorModel: ObservableObject {
                             line += String(format: " %@ %.1f ms (%dx%d)", pr.name, best * 1e3, n, C)
                         }
                     } catch { line += " ERROR \(error.localizedDescription)" }
-                    ANEPurgeCompiled(mil: mil, hashes: h)
+                    if !inPack { ANEPurgeCompiled(mil: mil, hashes: h) }
                     Task { @MainActor in self.note("QIMG_PROBE " + line) }
                 }
                 Task { @MainActor in self.note("QIMG_PROBE done; \(self.storageLine())"); if self.exitAfter { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) } } }

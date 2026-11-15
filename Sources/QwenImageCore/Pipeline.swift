@@ -68,6 +68,7 @@ public final class QwenImagePipeline {
         t["dit_text"] = dit.timings.text
         t["denoise"] = dit.timings.denoise
         t["block_loads"] = dit.blockLoadSeconds
+        t["block_wait"] = dit.blockWaitSeconds
         t["gpu_attention"] = dit.gpuName != nil ? 1 : 0
         for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
         for (k, v) in dit.timings.phase { t["phase_" + k] = v }

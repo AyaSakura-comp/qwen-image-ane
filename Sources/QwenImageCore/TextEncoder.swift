@@ -71,6 +71,8 @@ final class ProgramStream {
     private let queue = DispatchQueue(label: "qimg.program-loader", qos: .userInitiated)
     let resident: Bool
     var loadSeconds = 0.0
+    /// time get() blocked waiting for a load (prefetch not far enough ahead)
+    var waitSeconds = 0.0
     var cachedCount = 0
 
     /// resident: keep everything loaded after first use (enough memory, e.g. a 16 GB Mac).
@@ -108,7 +110,11 @@ final class ProgramStream {
         request(i)
         for k in 1...max(1, ahead) { request((i + k) % names.count) }
         lock.lock(); defer { lock.unlock() }
-        while slots[i] == nil && errors[i] == nil { lock.wait() }
+        if slots[i] == nil && errors[i] == nil {
+            let t0 = Date()
+            while slots[i] == nil && errors[i] == nil { lock.wait() }
+            waitSeconds += Date().timeIntervalSince(t0)   // compute stalled on a program load
+        }
         if let e = errors[i] { throw e }
         return slots[i]!
     }

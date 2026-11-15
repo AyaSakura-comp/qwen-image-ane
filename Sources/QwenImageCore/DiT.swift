@@ -509,6 +509,7 @@ public final class DiTRunner {
     }
 
     public var blockLoadSeconds: Double { blocks.loadSeconds }
+    public var blockWaitSeconds: Double { blocks.waitSeconds }
     public func release() { blocks.releaseAll(); attnImage.removeAll() }
 }
 
