@@ -234,6 +234,8 @@ public final class DiTRunner {
         let (ic, isn) = cosSin(ang[L..<(L + S)], rows: Sp)
         var rng = GaussianRNG(seed: seed)
         var lat = rng.normals(S * 64)
+        let pipe = DiTRunner.pipelineEnabled
+            ? DiTPipe(attn: ai, blocks: nb, chunks: Sp / C, C: C, L: L, S: S, cos: ic, sin: isn) : nil
         let t2 = Date()
         let nsteps = sigmas.count - 1
         timings.perStep = []
@@ -241,13 +243,26 @@ public final class DiTRunner {
             let tsStart = Date()
             var latp = [Float16](repeating: 0, count: Sp * 64)
             for j in 0..<(S * 64) { latp[j] = Float16(lat[j]) }
-            x = [Float16](repeating: 0, count: Sp * H)
+            if pipe == nil { x = [Float16](repeating: 0, count: Sp * H) }
+            var v16 = [Float16](repeating: 0, count: Sp * 64)
             for ch in 0..<(Sp / C) {
                 latp.withUnsafeBufferPointer { imgIn["p0_main", "a_z"].write($0.baseAddress! + ch * C * 64) }
                 try imgIn.eval("p0_main")
-                x.withUnsafeMutableBufferPointer { imgIn["p0_main", "o_x"].read($0.baseAddress! + ch * C * H) }
+                if let pipe {
+                    imgIn["p0_main", "o_x"].read(DiTPipe.base(pipe.X[0][ch]).assumingMemoryBound(to: Float16.self))
+                } else {
+                    x.withUnsafeMutableBufferPointer { imgIn["p0_main", "o_x"].read($0.baseAddress! + ch * C * H) }
+                }
             }
-            for b in 0..<nb {
+            if let pipe {
+                try pipelinedBlocks(pipe, txtKV: txtKV, step: i, nsteps: nsteps, progress: progress)
+                for ch in 0..<(Sp / C) {
+                    final["p0_main", "a_x"].write(DiTPipe.base(pipe.X[nb % 2][ch]).assumingMemoryBound(to: Float16.self))
+                    try final.eval("p0_main")
+                    v16.withUnsafeMutableBufferPointer { final["p0_main", "o_v"].read($0.baseAddress! + ch * C * 64) }
+                }
+            }
+            for b in 0..<nb where pipe == nil {
                 if shouldCancel?() == true { throw QIError.input("cancelled") }
                 let p = try blocks.get(b)
                 if b == 0 { setMod(p, row: i + 1) }
@@ -259,8 +274,8 @@ public final class DiTRunner {
                 blocks.done(b)
                 progress?("step \(i + 1)/\(nsteps)", (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps))
             }
-            var v = [Float16](repeating: 0, count: Sp * 64)
-            for ch in 0..<(Sp / C) {
+            var v = v16
+            for ch in 0..<(Sp / C) where pipe == nil {
                 x.withUnsafeBufferPointer { final["p0_main", "a_x"].write($0.baseAddress! + ch * C * H) }
                 try final.eval("p0_main")
                 v.withUnsafeMutableBufferPointer { final["p0_main", "o_v"].read($0.baseAddress! + ch * C * 64) }

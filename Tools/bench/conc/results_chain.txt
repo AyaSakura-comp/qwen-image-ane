@@ -1,0 +1,16 @@
+[ane_lock] waited 7s
+         check warm-up chainP vs serial chain: cos 1.0000000 max|d| 0, 0 values differ
+[serial order + DiTRunner host copies]
+chainS   wall  2411.2 ms | eval sums qkv  455.7 attn  793.5 post 1067.9 (= 2317.1) | no-eval-in-flight  94.1 ms
+         (8 blocks) cpu copies 94.1 ms
+[serial order, zero-copy surfaces]
+chainS   wall  2375.2 ms | eval sums qkv  468.9 attn  807.5 post 1073.8 (= 2350.3) | no-eval-in-flight  24.9 ms
+         (8 blocks) cpu copies 24.9 ms
+[pipelined, spin-wait]
+chainP   wall  2191.7 ms | eval sums qkv 1581.6 attn 1427.2 post 1686.3 (= 4695.0) | no-eval-in-flight  18.3 ms
+         check chainP vs serial chain: cos 1.0000000 max|d| 0, 0 values differ
+[pipelined, condvar wait]
+chainP   wall  2153.7 ms | eval sums qkv 1800.8 attn 1365.7 post 1772.4 (= 4938.9) | no-eval-in-flight   1.7 ms
+         check chainP vs serial chain: cos 1.0000000 max|d| 0, 0 values differ
+CHAIN BEST of 5 (8 blocks), ms/block: serial+copies 290.6 | serial zero-copy 284.5 (-2.1%) | pipelined spin 268.4 (-7.6%) | pipelined condvar 268.7 (-7.5%)
+  -> x32 s/step: 9.30 / 9.10 / 8.59 / 8.60

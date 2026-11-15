@@ -1,0 +1,25 @@
+[ane_lock] waited 108s
+probe tiny-eval round trip: 86.6 us/eval (serial)
+probe tiny-eval two threads: 1000 evals in 79.3 ms = 79.3 us/eval
+probe qkv || qkv (2 reqs)    serial   107.8 ms  two threads   105.5 ms  (-2.1%)  [A alone 2.24 ms/eval]
+probe post || post (2 reqs)  serial   260.1 ms  two threads   259.3 ms  (-0.3%)  [A alone 5.42 ms/eval]
+probe qkv || post (same prog) serial   183.3 ms  two threads   182.7 ms  (-0.3%)  [A alone 2.21 ms/eval]
+probe attn || post           serial   226.8 ms  two threads   214.5 ms  (-5.4%)  [A alone 4.00 ms/eval]
+probe attn || attn (2 reqs)  serial   194.5 ms  two threads   189.9 ms  (-2.3%)  [A alone 4.05 ms/eval]
+probe attn || qkv            serial   148.7 ms  two threads   139.0 ms  (-6.5%)  [A alone 3.98 ms/eval]
+probe attnA || attnB (2 progs) serial   192.5 ms  two threads   181.8 ms  (-5.6%)  [A alone 3.99 ms/eval]
+probe post b00 || post b01   serial   261.0 ms  two threads   249.2 ms  (-4.5%)  [A alone 5.42 ms/eval]
+probe qkv b01 || post b00    serial   183.4 ms  two threads   173.6 ms  (-5.4%)  [A alone 2.22 ms/eval]
+probe qkv b00 || qkv b01     serial   107.0 ms  two threads    98.1 ms  (-8.4%)  [A alone 2.22 ms/eval]
+probe attn||post||qkv(b01)   serial   283.4 ms  three threads   263.8 ms  (-6.9%)
+probe attnA||attnB||post     serial   322.6 ms  three threads   305.6 ms  (-5.3%)
+serial   wall   292.7 ms | eval sums qkv   55.0 attn   96.6 post  131.7 (=  283.4) | no-eval-in-flight   9.3 ms
+         cpu copies 9.3 ms
+zc       wall   285.5 ms | eval sums qkv   54.2 attn   96.7 post  132.4 (=  283.3) | no-eval-in-flight   2.2 ms
+         cpu copies 2.2 ms
+         check zc vs serial: cos 1.0000000 max|d| 0, 0/12582912 values differ
+zcp      wall   281.9 ms | eval sums qkv   54.7 attn   95.7 post  131.3 (=  281.7) | no-eval-in-flight   0.2 ms
+         check zcp vs serial: cos 1.0000000 max|d| 0, 0/12582912 values differ
+zc2      wall   277.9 ms | eval sums qkv   55.0 attn  127.0 post  196.1 (=  378.2) | no-eval-in-flight   0.3 ms
+         check zc2 vs serial: cos 1.0000000 max|d| 0, 0/12582912 values differ
+BEST of 5: serial 290.8  zc 285.5  zcp 281.6  zc2 277.6 ms/block  -> x32: 9.30 / 9.13 / 9.01 / 8.88 s/step

@@ -1,0 +1,31 @@
+[ane_lock] waited 88s
+[  0.0%] Loading text encoder
+[  8.0%] Loading diffusion transformer
+[ 10.7%] text prefix
+[  8.3%] step 1/8
+[ 19.1%] step 2/8
+[ 29.8%] step 3/8
+[ 40.6%] step 4/8
+[ 51.3%] step 5/8
+[ 62.1%] step 6/8
+[ 72.8%] step 7/8
+[ 83.6%] step 8/8
+[ 94.0%] VAE decoder
+[100.0%] Done
+ane_compiles     0.00 s
+block_loads     1.95 s
+denoise    68.93 s
+dit_load     1.99 s
+dit_text     0.72 s
+step1     8.71 s
+step2     8.73 s
+step3     8.73 s
+step4     8.55 s
+step5     8.56 s
+step6     8.57 s
+step7     8.54 s
+step8     8.54 s
+text_encoder     2.00 s
+total    79.49 s
+vae     4.75 s
+out/pipe_720.png

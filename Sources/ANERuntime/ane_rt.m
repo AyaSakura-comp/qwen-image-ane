@@ -336,6 +336,23 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
     return ok;
 }
 
+- (id)requestForProcedure:(int)p inputs:(NSArray *)ins outputs:(NSArray *)outs {
+    ANEProc *pr = _procs[p];
+    NSMutableArray *wi = [NSMutableArray array], *wo = [NSMutableArray array];
+    for (id s in ins) [wi addObject:((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), (__bridge IOSurfaceRef)s)];
+    for (id s in outs) [wo addObject:((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), (__bridge IOSurfaceRef)s)];
+    return ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
+        @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+        wi, pr.iIn, wo, pr.iOut, nil, nil, @(pr.procIndex));
+}
+
+- (BOOL)evalRequest:(id)request error:(NSError **)error {
+    NSError *e = nil;
+    BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(_model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, request, &e);
+    if (!ok && error) *error = e;
+    return ok;
+}
+
 - (NSDictionary *)inputLayout:(int)i procedure:(int)p { return _procs[p].inLayouts[i]; }
 - (NSDictionary *)outputLayout:(int)i procedure:(int)p { return _procs[p].outLayouts[i]; }
 - (NSArray<NSString *> *)inputNames:(int)p { return _procs[p].inNames; }

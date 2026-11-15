@@ -54,6 +54,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSString *> *)outputNames:(int)p;
 /// Replace a procedure's input/output surface (e.g. one buffer shared by many programs); rebuilds the request.
 - (void)bindSurface:(IOSurfaceRef)surf isOutput:(BOOL)isOut index:(int)i procedure:(int)p;
+/// A standalone request for procedure `p` over the given surfaces (surface order = the procedure's sorted names).
+/// Many requests per procedure may exist (e.g. one per chunk with per-chunk x / q surfaces: no CPU copies).
+/// Evals of DIFFERENT programs may be issued from different threads concurrently (the ANE overlaps them);
+/// evals of the same program serialise.
+- (id)requestForProcedure:(int)p inputs:(NSArray *)inputSurfaces outputs:(NSArray *)outputSurfaces;  // IOSurfaceRef elements
+- (BOOL)evalRequest:(id)request error:(NSError * _Nullable * _Nullable)error;
 @property (nonatomic, readonly) double compileSeconds;
 /// YES when aned already had the compiled program (compile was skipped).
 @property (nonatomic, readonly) BOOL loadedFromCache;
