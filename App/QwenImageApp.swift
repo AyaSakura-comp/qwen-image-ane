@@ -337,7 +337,10 @@ final class GeneratorModel: ObservableObject {
             opts.width = size.width; opts.height = size.height; opts.seed = seed
             opts.resident = false; opts.prefetch = 2
             opts.shouldCancel = { job.cancelled }
-            opts.gpuAllowed = { AppActivity.shared.foreground }   // GPU attention only while in the foreground
+            // ANE-optimized path (all networks on the Neural Engine). --gpu enables the GPU-attention hybrid
+            // (foreground only).
+            opts.gpuAttention = ProcessInfo.processInfo.arguments.contains("--gpu")
+            opts.gpuAllowed = { AppActivity.shared.foreground }
             do {
                 let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
                 var lastStage = ""
