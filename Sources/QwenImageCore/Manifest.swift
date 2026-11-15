@@ -79,11 +79,13 @@ public enum QIError: Error, LocalizedError {
     case badModel(String)
     case ane(String)
     case input(String)
+    case gpu(String)
     public var errorDescription: String? {
         switch self {
         case .badModel(let s): return "model: \(s)"
         case .ane(let s): return "ANE: \(s)"
         case .input(let s): return s
+        case .gpu(let s): return "GPU: \(s)"
         }
     }
 }

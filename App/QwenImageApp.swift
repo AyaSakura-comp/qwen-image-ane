@@ -235,6 +235,7 @@ final class GeneratorModel: ObservableObject {
         begin("Generating"); image = nil; savedURL = nil
         let prompt = self.prompt, size = self.size, seed = self.seed
         let models = modelsDir, runtime = runtimeDir
+        _ = AppActivity.shared   // start observing foreground/background on the main thread
         note("generate \(size.width)x\(size.height) seed \(seed) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
         JobRunner.shared.start(title: "Generating image", subtitle: "\(size.width)×\(size.height) on the Neural Engine",
                                onMode: { bg in Task { @MainActor in self.background = bg; self.note(bg ? "running as a background task" : "running in the foreground") } }) { [weak self] job in
@@ -243,6 +244,7 @@ final class GeneratorModel: ObservableObject {
             opts.width = size.width; opts.height = size.height; opts.seed = seed
             opts.resident = false; opts.prefetch = 2
             opts.shouldCancel = { job.cancelled }
+            opts.gpuAllowed = { AppActivity.shared.foreground }   // GPU attention only while in the foreground
             do {
                 let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
                 var lastStage = ""

@@ -141,9 +141,19 @@ public final class DiTRunner {
     let runtimeDir: URL
     public var timings = DiTTimings()
     public var shouldCancel: (() -> Bool)? = nil
+    /// Image-block attention on the GPU (ANE/GPU hybrid: qkv/post on the ANE, MPSGraph SDPA on the GPU, overlapped).
+    /// Default on when a Metal device exists (macOS 15 / iOS 18); QIMG_GPU_ATTN=0 forces the ANE-only path.
+    /// May be switched between runs (e.g. off while an iOS app is in the background without GPU entitlement);
+    /// polled per step via `gpuAllowed`, and a failing GPU step is redone on the ANE.
+    public var useGPUAttention: Bool
+    public var gpuAllowed: (() -> Bool)? = nil
+    private var gpuObj: AnyObject? = nil
+    public private(set) var gpuName: String? = nil
 
     /// resident: keep all 32 block programs loaded (Mac); otherwise stream them with `ahead` prefetch (iPhone).
-    public init(dir: URL, resident: Bool, ahead: Int = 2, runtimeDir: URL) throws {
+    public init(dir: URL, resident: Bool, ahead: Int = 2, runtimeDir: URL, gpuAttention: Bool = true) throws {
+        let env = ProcessInfo.processInfo.environment["QIMG_GPU_ATTN"]
+        useGPUAttention = env.map { $0 != "0" } ?? gpuAttention
         m = try StageManifest(dir: dir)
         Lp = m.int("lp") ?? 256; C = m.int("chunk") ?? 128
         sigmas = m.doubles("sigmas").map { Float($0) }
@@ -174,6 +184,9 @@ public final class DiTRunner {
     /// key split keeps each [32,512,1570] score block at the size where the elementwise passes stay fast).
     func imageAttention(T: Int, chunks n: Int) throws -> Program {
         let (CA, KB) = n % 4 == 0 ? (4 * C, 2) : n % 2 == 0 ? (2 * C, 1) : (C, 1)
+        return try imageAttention(T: T, rows: CA, KB: KB)
+    }
+    func imageAttention(T: Int, rows CA: Int, KB: Int) throws -> Program {
         if let p = attnImage[T * 100_000 + CA] { return p }
         let name = "attn_c\(CA)_t\(T)_kb\(KB)"
         try attentionMIL(C: CA, T: T, KB: KB).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
@@ -295,50 +308,256 @@ public final class DiTRunner {
         }
         timings.text = Date().timeIntervalSince(t1)
         // ---- 8 Euler steps over the fixed Turbo schedule
-        let ai = try imageAttention(T: T, chunks: Sp / C)
-        let KT = ai["p0_attn", "b_k"], VT = ai["p0_attn", "c_v"]
         let (ic, isn) = cosSin(ang[L..<(L + S)], rows: Sp)
+        var hybrid: AnyObject? = nil
+        if #available(macOS 15.0, iOS 18.0, *), useGPUAttention {
+            hybrid = try makeHybrid(n: Sp / C, T: T, L: L, S: S, cos: ic, sin: isn)
+        }
+        var ai: Program? = nil   // ANE image attention (only built when the ANE path runs)
         var rng = GaussianRNG(seed: seed)
         var lat = rng.normals(S * 64)
         let t2 = Date()
-        let nsteps = sigmas.count - 1
+        var nsteps = sigmas.count - 1
+        if let m = ProcessInfo.processInfo.environment["QIMG_MAX_STEPS"].flatMap({ Int($0) }) { nsteps = min(nsteps, m) }  // timing only
         timings.perStep = []
         for i in 0..<nsteps {
             let tsStart = Date()
             var latp = [Float16](repeating: 0, count: Sp * 64)
             for j in 0..<(S * 64) { latp[j] = Float16(lat[j]) }
-            x = [Float16](repeating: 0, count: Sp * H)
-            for ch in 0..<(Sp / C) {
-                latp.withUnsafeBufferPointer { imgIn["p0_main", "a_z"].write($0.baseAddress! + ch * C * 64) }
-                try imgIn.eval("p0_main")
-                x.withUnsafeMutableBufferPointer { imgIn["p0_main", "o_x"].read($0.baseAddress! + ch * C * H) }
-            }
-            for b in 0..<nb {
-                if shouldCancel?() == true { throw QIError.input("cancelled") }
-                let p = try blocks.get(b)
-                if b == 0 { setMod(p, row: i + 1) }
-                for h in 0..<NH {
-                    txtKV[b].0.withUnsafeBufferPointer { _ = memcpy(KT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
-                    txtKV[b].1.withUnsafeBufferPointer { _ = memcpy(VT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
+            let prog: (Int) -> Void = { (b: Int) in _ = progress?("step \(i + 1)/\(nsteps)", (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps)) }
+            var v: [Float16]? = nil
+            if #available(macOS 15.0, iOS 18.0, *), let hb = hybrid as? HybridBuffers, gpuAllowed?() ?? true {
+                do {
+                    v = try stepHybrid(row: i + 1, latp: latp, hb: hb, txtKV: txtKV, progress: prog)
+                } catch QIError.gpu(let msg) {
+                    FileHandle.standardError.write("qimg: GPU attention failed (\(msg)); step \(i + 1) redone on the ANE\n".data(using: .utf8)!)
+                    hb.gpu.drain()
+                    hybrid = nil
                 }
-                try layer(p, x: &x, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0)
-                blocks.done(b)
-                progress?("step \(i + 1)/\(nsteps)", (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps))
             }
-            var v = [Float16](repeating: 0, count: Sp * 64)
-            for ch in 0..<(Sp / C) {
-                x.withUnsafeBufferPointer { final["p0_main", "a_x"].write($0.baseAddress! + ch * C * H) }
-                try final.eval("p0_main")
-                v.withUnsafeMutableBufferPointer { final["p0_main", "o_v"].read($0.baseAddress! + ch * C * 64) }
+            if v == nil {
+                if ai == nil { ai = try imageAttention(T: T, chunks: Sp / C) }
+                v = try stepANE(row: i + 1, latp: latp, ai: ai!, L: L, S: S, T: T, cos: ic, sin: isn, txtKV: txtKV, progress: prog)
             }
             let dt = sigmas[i + 1] - sigmas[i]
-            for j in 0..<(S * 64) { lat[j] += dt * Float(v[j]) }
+            for j in 0..<(S * 64) { lat[j] += dt * Float(v![j]) }
             timings.perStep.append(Date().timeIntervalSince(tsStart))
         }
         timings.denoise = Date().timeIntervalSince(t2)
         return lat
     }
 
+
+    /// One denoise step, ANE only (image attention program `ai`); returns the velocity [Sp, 64].
+    func stepANE(row: Int, latp: [Float16], ai: Program, L: Int, S: Int, T: Int, cos ic: [Float16], sin isn: [Float16],
+                 txtKV: [([Float16], [Float16])], progress: (Int) -> Void) throws -> [Float16] {
+        let Sp = latp.count / 64, nb = blockCount
+        let KT = ai["p0_attn", "b_k"], VT = ai["p0_attn", "c_v"]
+        var x = [Float16](repeating: 0, count: Sp * H)
+        for ch in 0..<(Sp / C) {
+            latp.withUnsafeBufferPointer { imgIn["p0_main", "a_z"].write($0.baseAddress! + ch * C * 64) }
+            try imgIn.eval("p0_main")
+            x.withUnsafeMutableBufferPointer { imgIn["p0_main", "o_x"].read($0.baseAddress! + ch * C * H) }
+        }
+        for b in 0..<nb {
+            if shouldCancel?() == true { throw QIError.input("cancelled") }
+            let p = try blocks.get(b)
+            if b == 0 { setMod(p, row: row) }
+            for h in 0..<NH {
+                txtKV[b].0.withUnsafeBufferPointer { _ = memcpy(KT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
+                txtKV[b].1.withUnsafeBufferPointer { _ = memcpy(VT.f16 + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
+            }
+            try layer(p, x: &x, cos: ic, sin: isn, attn: ai, k0: L, kvRows: S, mask: nil, maskCols: 0)
+            blocks.done(b)
+            progress(b)
+        }
+        var v = [Float16](repeating: 0, count: Sp * 64)
+        for ch in 0..<(Sp / C) {
+            x.withUnsafeBufferPointer { final["p0_main", "a_x"].write($0.baseAddress! + ch * C * H) }
+            try final.eval("p0_main")
+            v.withUnsafeMutableBufferPointer { final["p0_main", "o_v"].read($0.baseAddress! + ch * C * 64) }
+        }
+        return v
+    }
+
+    /// Buffers of the hybrid path for one image size; nil (-> ANE path) when the GPU or a needed layout is missing.
+    func makeHybrid(n: Int, T: Int, L: Int, S: Int, cos ic: [Float16], sin isn: [Float16]) throws -> AnyObject? {
+        guard #available(macOS 15.0, iOS 18.0, *) else { return nil }
+        if gpuObj == nil { gpuObj = GPUAttention(C: C) }
+        guard let g = gpuObj as? GPUAttention else { return nil }
+        gpuName = g.name
+        let p = try blocks.get(0)
+        let gpuViews = [p["p0_qkv", "a_x"], p["p0_qkv", "o0_k"], p["p0_qkv", "o1_v"], p["p0_qkv", "o2_q"], p["p1_post", "a_x"],
+                        p["p1_post", "b_o"], p["p1_post", "o_x"], imgIn["p0_main", "o_x"], final["p0_main", "a_x"]]
+        if let bad = gpuViews.first(where: { !$0.contiguous }) {
+            FileHandle.standardError.write("qimg: \(bad.spec.name) has a padded ANE layout; GPU attention off\n".data(using: .utf8)!)
+            return nil
+        }
+        let hb = try HybridBuffers(gpu: g, n: n, C: C, T: T, L: L, S: S, cosView: p["p0_qkv", "d_cos"], sinView: p["p0_qkv", "e_sin"])
+        for c in 0..<n {
+            ic.withUnsafeBufferPointer { ANEView(rebasing: p["p0_qkv", "d_cos"], to: hb.CS[c].ptr).write($0.baseAddress! + c * C * HD) }
+            isn.withUnsafeBufferPointer { ANEView(rebasing: p["p0_qkv", "e_sin"], to: hb.SN[c].ptr).write($0.baseAddress! + c * C * HD) }
+        }
+        if hb.aneChunks > 0 {
+            let ai = try imageAttention(T: T, rows: 4 * C, KB: 2)
+            guard ai["p0_attn", "a_q"].contiguous, ai["p0_attn", "o_o"].contiguous, ai["p0_attn", "b_k"].contiguous else {
+                FileHandle.standardError.write("qimg: padded ANE attention layout; GPU attention off\n".data(using: .utf8)!)
+                return nil
+            }
+            hb.aneAttn = ai
+        }
+        g.prepare(T: T, groups: hb.groups)
+        return hb
+    }
+
+    /// One denoise step of the ANE/GPU hybrid. Per block b: the ANE waits for the GPU attention of chunk c, runs
+    /// p1_post(b, c) and right away p0_qkv(b+1, c); the GPU copies that chunk's K/V into the next block's K/V buffer
+    /// (double-buffered) and, once the ANE finished block b, runs all attention chunks of block b+1 while the ANE
+    /// works through post/qkv. x, q, k, v and the attention output stay in per-chunk IOSurfaces (no CPU copies).
+    @available(macOS 15.0, iOS 18.0, *)
+    func stepHybrid(row: Int, latp: [Float16], hb: HybridBuffers, txtKV: [([Float16], [Float16])],
+                    progress: (Int) -> Void) throws -> [Float16] {
+        let g = hb.gpu, n = hb.n, T = hb.T, L = hb.L, S = hb.S, nb = blockCount, key = "h\(hb.id)"
+        var tq: UInt64 = 0, ta: UInt64 = 0, tp: UInt64 = 0, tc: UInt64 = 0, tn: UInt64 = 0
+        let c0 = n - hb.aneChunks   // chunks c0..<n: attention on the ANE (4 per eval), the rest on the GPU
+        for c in 0..<n {
+            latp.withUnsafeBufferPointer { imgIn["p0_main", "a_z"].write($0.baseAddress! + c * C * 64) }
+            let r = try imgIn.cachedRequest("\(key)/in/\(c)") { try imgIn.request("p0_main", outputs: ["o_x": hb.X[0][c].surf]) }
+            try imgIn.eval(request: r, "p0_main")
+        }
+        func qkv(_ p: Program, _ s: Int, _ c: Int) throws {
+            let r = try p.cachedRequest("\(key)/q\(s)/\(c)") {
+                try p.request("p0_qkv", inputs: ["a_x": hb.X[s][c].surf, "d_cos": hb.CS[c].surf, "e_sin": hb.SN[c].surf],
+                              outputs: ["o0_k": hb.KC[c].surf, "o1_v": hb.VC[c].surf, "o2_q": hb.QC[c].surf])
+            }
+            let t0 = tick(); try p.eval(request: r, "p0_qkv"); tq += tick() - t0
+        }
+        func post(_ p: Program, _ s: Int, _ c: Int) throws {
+            let r = try p.cachedRequest("\(key)/p\(s)/\(c)") {
+                try p.request("p1_post", inputs: ["a_x": hb.X[s][c].surf, "b_o": hb.OC[c].surf], outputs: ["o_x": hb.X[1 - s][c].surf])
+            }
+            let t0 = tick(); try p.eval(request: r, "p1_post"); tp += tick() - t0
+        }
+        func putText(_ b: Int) {   // text K/V rows 0..<L of block b (the buffer's previous user, block b-2, is done)
+            let t0 = tick()
+            let kd = hb.KV[b & 1][0].f16, vd = hb.KV[b & 1][1].f16
+            for h in 0..<NH {
+                txtKV[b].0.withUnsafeBufferPointer { _ = memcpy(kd + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
+                txtKV[b].1.withUnsafeBufferPointer { _ = memcpy(vd + h * T * HD, $0.baseAddress! + h * L * HD, L * HD * 2) }
+            }
+            tc += tick() - t0
+        }
+        func gather(_ b: Int, _ c: Int) {
+            g.gather(kc: hb.KC[c], vc: hb.VC[c], kd: hb.KV[b & 1][0], vd: hb.KV[b & 1][1], T: T, row0: L + c * C, nr: min(C, S - c * C))
+        }
+        func aneAttend(_ b: Int, _ c: Int) throws {   // chunks c..<c+4 on the ANE (K/V gathers are complete: an
+            let ai = hb.aneAttn!                           // earlier GPU chunk, queued after them, was waited for)
+            let t0 = tick()
+            let AQ = ai["p0_attn", "a_q"].f16, AO = ai["p0_attn", "o_o"].f16, CA = 4 * C
+            for j in 0..<4 { for h in 0..<NH { memcpy(AQ + (h * CA + j * C) * HD, hb.QC[c + j].f16 + h * C * HD, C * HD * 2) } }
+            let r = try ai.cachedRequest("\(key)/a\(b & 1)") {
+                try ai.request("p0_attn", inputs: ["b_k": hb.KV[b & 1][0].surf, "c_v": hb.KV[b & 1][1].surf])
+            }
+            try ai.eval(request: r, "p0_attn")
+            for j in 0..<4 { memcpy(hb.OC[c + j].ptr, AO + j * C * H, C * H * 2) }
+            tn += tick() - t0
+        }
+        func attend(_ b: Int) -> [UInt64] {   // event value per GPU chunk (chunks of one group share it)
+            var ev: [UInt64] = [], c = 0
+            for G in hb.groups {
+                let e = g.attention(q: Array(hb.QC[c..<(c + G)]), k: hb.KV[b & 1][0], v: hb.KV[b & 1][1], o: Array(hb.OC[c..<(c + G)]), T: T)
+                ev += Array(repeating: e, count: G); c += G
+            }
+            return ev
+        }
+        var p = try blocks.get(0)
+        setMod(p, row: row)
+        putText(0)
+        for c in 0..<n { try qkv(p, 0, c); gather(0, c) }
+        var ev = attend(0)
+        for b in 0..<nb {
+            if shouldCancel?() == true { g.drain(); throw QIError.input("cancelled") }
+            let pn: Program? = b + 1 < nb ? try blocks.get(b + 1) : nil
+            if pn != nil { putText(b + 1) }
+            let s = b & 1
+            for c in 0..<n {
+                if c < c0 {
+                    let t0 = tick(); try g.wait(ev[c]); ta += tick() - t0
+                } else if (c - c0) % 4 == 0 {
+                    try aneAttend(b, c)
+                }
+                try post(p, s, c)
+                if let pn { try qkv(pn, 1 - s, c); gather(b + 1, c) }
+            }
+            if pn != nil { ev = attend(b + 1) }
+            blocks.done(b)
+            if let pn { p = pn }
+            progress(b)
+        }
+        var v = [Float16](repeating: 0, count: n * C * 64)
+        for c in 0..<n {
+            let r = try final.cachedRequest("\(key)/out/\(c)") { try final.request("p0_main", inputs: ["a_x": hb.X[nb & 1][c].surf]) }
+            try final.eval(request: r, "p0_main")
+            v.withUnsafeMutableBufferPointer { final["p0_main", "o_v"].read($0.baseAddress! + c * C * 64) }
+        }
+        if QIMG_PROFILE {
+            for (k, v) in [("qkv", tq), ("attn", ta), ("post", tp), ("copy", tc), ("attn_ane", tn)] { timings.phase[k, default: 0] += Double(v) / 1e9 }
+            let (gs, es) = g.takeStats()
+            timings.phase["gpu_busy", default: 0] += gs; timings.phase["gpu_encode", default: 0] += es
+        }
+        return v
+    }
+
     public var blockLoadSeconds: Double { blocks.loadSeconds }
     public func release() { blocks.releaseAll(); attnImage.removeAll() }
+}
+
+/// Per-chunk IOSurface/MTLBuffer set of the hybrid path for one image size (n chunks of C rows, T keys).
+@available(macOS 15.0, iOS 18.0, *)
+final class HybridBuffers {
+    static var counter = 0
+    let id: Int
+    let gpu: GPUAttention
+    let n: Int, T: Int, L: Int, S: Int
+    let X: [[SharedSurface]]                 // [2][n] block input/output ping-pong (x stays in surfaces all step)
+    let CS: [SharedSurface], SN: [SharedSurface]
+    let KC: [SharedSurface], VC: [SharedSurface], QC: [SharedSurface], OC: [SharedSurface]
+    let KV: [[SharedSurface]]                // [2][k, v] attention K/V [32][T][128], double-buffered across blocks
+    /// GPU attention dispatch sizes in chunks: the first chunk alone (the ANE waits on it at every block start),
+    /// then groups of QIMG_GPU_GROUP chunks (default 1: on the M4 larger groups lengthen the ANE waits more than the saved K/V traffic helps).
+    let groups: [Int]
+    /// Trailing chunks whose attention runs on the ANE (multiple of 4) when the GPU alone would be the bottleneck
+    /// (long sequences: GPU SDPA cost grows with T and slows down next to the ANE). QIMG_ANE_ATTN_CHUNKS overrides.
+    let aneChunks: Int
+    var aneAttn: Program? = nil
+
+    init(gpu: GPUAttention, n: Int, C: Int, T: Int, L: Int, S: Int, cosView: ANEView, sinView: ANEView) throws {
+        HybridBuffers.counter += 1
+        id = HybridBuffers.counter
+        self.gpu = gpu; self.n = n; self.T = T; self.L = L; self.S = S
+        let dev = gpu.device
+        func mk(_ bytes: Int) throws -> SharedSurface {
+            guard let s = SharedSurface(bytes: bytes, device: dev) else { throw QIError.gpu("cannot wrap an IOSurface as MTLBuffer") }
+            return s
+        }
+        func list(_ bytes: Int) throws -> [SharedSurface] { try (0..<n).map { _ in try mk(bytes) } }
+        let xb = C * 4096 * 2, hb = 32 * C * 128 * 2, kvb = 32 * T * 128 * 2
+        X = [try list(xb), try list(xb)]
+        CS = try list(cosView.storageBytes); SN = try list(sinView.storageBytes)
+        KC = try list(hb); VC = try list(hb); QC = try list(hb); OC = try list(xb)
+        KV = [[try mk(kvb), try mk(kvb)], [try mk(kvb), try mk(kvb)]]
+        let env = ProcessInfo.processInfo.environment
+        // balance A = n (g - l) / (g + a), M4 numbers measured while both units run: GPU ~1.55e-3*T ms per chunk,
+        // ANE qkv+post ~5 ms per chunk, ANE attention ~1.2e-3*T ms per chunk plus the extra GPU slowdown it causes
+        // (shared DRAM bandwidth) ~1.4e-3*T. 720p (T 3140): 0; 1080p (T 7016, 55 chunks): 8 (sweep: A 0/4/8/12/16/24
+        // -> 20.3/18.2/19.1/18.4/19.7/20.8 s/step).
+        let g = 1.55e-3 * Double(T), l = 5.0, a = 2.6e-3 * Double(T)
+        let est = Int(Double(n) * max(0, g - l) / (g + a) / 4) * 4
+        let A = min(Int(env["QIMG_ANE_ATTN_CHUNKS"] ?? "").map { $0 / 4 * 4 } ?? est, (n - 1) / 4 * 4)
+        aneChunks = max(0, A)
+        let G = max(1, Int(env["QIMG_GPU_GROUP"] ?? "") ?? 1)
+        var gs = [1], left = n - aneChunks - 1
+        while left > 0 { gs.append(min(G, left)); left -= min(G, left) }
+        groups = gs
+    }
 }

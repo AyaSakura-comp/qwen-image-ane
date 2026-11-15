@@ -10,6 +10,11 @@ public final class QwenImagePipeline {
         /// Keep all programs of a stage loaded (needs ~7.5 GB free: Macs). false = stream programs (iPhone).
         public var resident = false
         public var prefetch = 2
+        /// Image attention on the GPU, overlapped with the ANE (macOS 15 / iOS 18 with Metal; env QIMG_GPU_ATTN=0 = off).
+        /// On iOS turn it off (or return false from gpuAllowed) while backgrounded without the continued-processing GPU entitlement.
+        public var gpuAttention = true
+        /// Polled before every denoise step; false runs that step ANE-only.
+        public var gpuAllowed: (() -> Bool)? = nil
         /// Polled between programs; returning true aborts with QIError.input("cancelled").
         public var shouldCancel: (() -> Bool)? = nil
         public init() {}
@@ -53,7 +58,8 @@ public final class QwenImagePipeline {
         t["text_encoder"] = tte
         progress?("Loading diffusion transformer", 0.08)
         let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,
-                                runtimeDir: runtimeDir.appendingPathComponent("dit"))
+                                runtimeDir: runtimeDir.appendingPathComponent("dit"), gpuAttention: o.gpuAttention)
+        dit.gpuAllowed = o.gpuAllowed
         t["dit_load"] = dit.timings.load
         dit.shouldCancel = o.shouldCancel
         let lat = try dit.run(emb: emb, L: L, width: o.width, height: o.height, seed: o.seed) { s, f in
@@ -62,6 +68,7 @@ public final class QwenImagePipeline {
         t["dit_text"] = dit.timings.text
         t["denoise"] = dit.timings.denoise
         t["block_loads"] = dit.blockLoadSeconds
+        t["gpu_attention"] = dit.gpuName != nil ? 1 : 0
         for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
         for (k, v) in dit.timings.phase { t["phase_" + k] = v }
         dit.release()

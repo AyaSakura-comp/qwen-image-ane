@@ -53,6 +53,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSDictionary *)outputLayout:(int)i procedure:(int)p;
 - (NSArray<NSString *> *)inputNames:(int)p;
 - (NSArray<NSString *> *)outputNames:(int)p;
+/// Extra request for procedure p with some surfaces replaced (IOSurfaceRef bridged as id, NSNull = keep the
+/// procedure's own surface); evaluate it with evalRequest:. Lets one program run on many surface sets without rebinding.
+- (id)requestForProcedure:(int)p inputs:(NSArray *)ins outputs:(NSArray *)outs;
+- (BOOL)evalRequest:(id)req error:(NSError * _Nullable * _Nullable)error;
 /// Replace a procedure's input/output surface (e.g. one buffer shared by many programs); rebuilds the request.
 - (void)bindSurface:(IOSurfaceRef)surf isOutput:(BOOL)isOut index:(int)i procedure:(int)p;
 @property (nonatomic, readonly) double compileSeconds;

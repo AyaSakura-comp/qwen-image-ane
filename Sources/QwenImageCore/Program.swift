@@ -25,6 +25,13 @@ public struct ANEView {
         }
     }
 
+    /// The same layout over another buffer (e.g. a per-chunk copy of an input surface).
+    init(rebasing v: ANEView, to b: UnsafeMutableRawPointer) {
+        base = b; spec = v.spec; C = v.C; H = v.H; W = v.W; rowBytes = v.rowBytes; planeBytes = v.planeBytes; contiguous = v.contiguous
+    }
+    /// Bytes a buffer with this layout needs.
+    var storageBytes: Int { contiguous ? spec.bytes : C * planeBytes }
+
     /// Copy `count` logical fp16 values in (row-major logical order).
     public func write(_ src: UnsafePointer<Float16>) {
         if contiguous { memcpy(base, src, spec.bytes); return }
@@ -121,6 +128,29 @@ public final class Program {
     public subscript(_ proc: String, _ name: String) -> ANEView {
         guard let v = views["\(proc)/\(name)"] else { fatalError("\(entry.name): no tensor \(proc)/\(name)") }
         return v
+    }
+
+    /// Prebuilt request for `proc` with some slots on other surfaces (by tensor name; the rest keep their bound
+    /// surfaces). Lets one program run over many surface sets (per-chunk buffers shared with the GPU) without copies.
+    func request(_ proc: String, inputs: [String: IOSurfaceRef] = [:], outputs: [String: IOSurfaceRef] = [:]) throws -> AnyObject {
+        guard let i = procIndex[proc] else { throw QIError.ane("\(entry.name): no procedure \(proc)") }
+        let p = entry.procs[Int(i)]
+        let ins: [Any] = p.inputs.map { t in inputs[t.name].map { $0 as Any } ?? NSNull() }
+        let outs: [Any] = p.outputs.map { t in outputs[t.name].map { $0 as Any } ?? NSNull() }
+        return prog.request(forProcedure: i, inputs: ins, outputs: outs) as AnyObject
+    }
+
+    /// Requests built for this program instance (they die with it, so streamed programs never see stale ones).
+    var requestCache: [String: AnyObject] = [:]
+    func cachedRequest(_ key: String, _ make: () throws -> AnyObject) rethrows -> AnyObject {
+        if let r = requestCache[key] { return r }
+        let r = try make()
+        requestCache[key] = r
+        return r
+    }
+
+    func eval(request r: AnyObject, _ tag: String) throws {
+        do { try prog.evalRequest(r) } catch { throw QIError.ane("\(entry.name)/\(tag) eval: \(error.localizedDescription)") }
     }
 
     public func eval(_ proc: String) throws {
