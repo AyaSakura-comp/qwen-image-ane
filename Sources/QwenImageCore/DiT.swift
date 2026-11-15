@@ -84,6 +84,9 @@ let QIMG_PROFILE = ProcessInfo.processInfo.environment["QIMG_PROFILE"] != nil
 public final class DiTRunner {
     let m: StageManifest
     public let Lp: Int, C: Int
+    /// Query chunk of the image attention (a multiple of C). Smaller block chunks (C = 64) run the LUT4 block
+    /// programs faster, while attention prefers >= 128 query rows: manifest "attn_chunk" or env QIMG_ATTN_CHUNK.
+    public let CA: Int
     let sigmas: [Float]
     let mod: [Float], so: [Float]
     let H = 4096, NH = 32, HD = 128
@@ -99,6 +102,8 @@ public final class DiTRunner {
     public init(dir: URL, resident: Bool, ahead: Int = 2, runtimeDir: URL) throws {
         m = try StageManifest(dir: dir)
         Lp = m.int("lp") ?? 256; C = m.int("chunk") ?? 128
+        CA = Int(ProcessInfo.processInfo.environment["QIMG_ATTN_CHUNK"] ?? "") ?? m.int("attn_chunk") ?? C
+        precondition(CA % C == 0, "attention chunk \(CA) must be a multiple of the block chunk \(C)")
         sigmas = m.doubles("sigmas").map { Float($0) }
         func f32(_ n: String) throws -> [Float] {
             let d = try Data(contentsOf: dir.appendingPathComponent(n))
@@ -124,12 +129,12 @@ public final class DiTRunner {
 
     func imageAttention(T: Int) throws -> Program {
         if let p = attnImage[T] { return p }
-        let name = "attn_c\(C)_t\(T)_nm"
-        try attentionMIL(C: C, T: T).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
+        let name = "attn_c\(CA)_t\(T)_nm"
+        try attentionMIL(C: CA, T: T).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
         let e = ProgramEntry(name: name, mil: name + ".mil", bin: nil, procs: [ProcSpec(name: "p0_attn",
-            inputs: [TensorSpec(name: "a_q", shape: [1, NH, C, HD]), TensorSpec(name: "b_k", shape: [1, NH, T, HD]),
+            inputs: [TensorSpec(name: "a_q", shape: [1, NH, CA, HD]), TensorSpec(name: "b_k", shape: [1, NH, T, HD]),
                      TensorSpec(name: "c_v", shape: [1, NH, T, HD])],
-            outputs: [TensorSpec(name: "o_o", shape: [1, C, H])])], weightBytes: 0)
+            outputs: [TensorSpec(name: "o_o", shape: [1, CA, H])])], weightBytes: 0)
         let p = try Program(entry: e, dir: runtimeDir)
         p.bindAll(pool)
         attnImage[T] = p
@@ -154,6 +159,10 @@ public final class DiTRunner {
         let T = KT.spec.shape[2]
         var qs = [Float16](repeating: 0, count: n * NH * C * HD)
         let qkvK = p["p0_qkv", "o0_k"], qkvV = p["p0_qkv", "o1_v"], qkvQ = p["p0_qkv", "o2_q"]
+        let aq = attn["p0_attn", "a_q"], ao = attn["p0_attn", "o_o"]
+        let ca = aq.spec.shape[2], N = n * C  // attention query chunk (multiple of C); qs is head-major [NH, N, HD] if ca != C
+        let split = ca != C
+        precondition(!split || (ca % C == 0 && N % ca == 0 && qkvQ.contiguous && aq.contiguous && ao.contiguous))
         var tq: UInt64 = 0, ta: UInt64 = 0, tp: UInt64 = 0, tc: UInt64 = 0
         for c in 0..<n {
             var t0 = tick()
@@ -170,18 +179,35 @@ public final class DiTRunner {
                     memcpy(VT.f16 + (h * T + k0 + c * C) * HD, qkvV.f16 + h * C * HD, nr * HD * 2)
                 }
             }
-            qs.withUnsafeMutableBufferPointer { qkvQ.read($0.baseAddress! + c * NH * C * HD) }
+            if split {
+                qs.withUnsafeMutableBufferPointer { q in
+                    for h in 0..<NH { memcpy(q.baseAddress! + (h * N + c * C) * HD, qkvQ.f16 + h * C * HD, C * HD * 2) }
+                }
+            } else {
+                qs.withUnsafeMutableBufferPointer { qkvQ.read($0.baseAddress! + c * NH * C * HD) }
+            }
             t1 = tick(); tc += t1 - t0
         }
+        let per = ca / C
         for c in 0..<n {
             var t0 = tick()
-            qs.withUnsafeBufferPointer { attn["p0_attn", "a_q"].write($0.baseAddress! + c * NH * C * HD) }
-            if let mask { mask.withUnsafeBufferPointer { attn["p0_attn", "j_mask"].write($0.baseAddress! + c * C * maskCols) } }
-            var t1 = tick(); tc += t1 - t0
-            try attn.eval("p0_attn")
-            t0 = tick(); ta += t0 - t1
+            var t1 = t0
+            if c % per == 0 {  // next attention query chunk covers block chunks c ..< c + per
+                let a = c / per
+                if split {
+                    qs.withUnsafeBufferPointer { q in
+                        for h in 0..<NH { memcpy(aq.f16 + h * ca * HD, q.baseAddress! + (h * N + a * ca) * HD, ca * HD * 2) }
+                    }
+                } else {
+                    qs.withUnsafeBufferPointer { aq.write($0.baseAddress! + a * NH * ca * HD) }
+                }
+                if let mask { mask.withUnsafeBufferPointer { attn["p0_attn", "j_mask"].write($0.baseAddress! + a * ca * maskCols) } }
+                t1 = tick(); tc += t1 - t0
+                try attn.eval("p0_attn")
+                t0 = tick(); ta += t0 - t1
+            }
             x.withUnsafeBufferPointer { p["p1_post", "a_x"].write($0.baseAddress! + c * C * H) }
-            p["p1_post", "b_o"].write(attn["p0_attn", "o_o"].f16)
+            p["p1_post", "b_o"].write(ao.f16 + (c % per) * C * H)
             t1 = tick(); tc += t1 - t0
             try p.eval("p1_post")
             t0 = tick(); tp += t0 - t1
@@ -198,7 +224,7 @@ public final class DiTRunner {
                     progress: ((String, Double) -> Void)? = nil) throws -> [Float] {
         let L = min(Lin, Lp)
         let hh = height / 16, ww = width / 16, S = hh * ww
-        let Sp = (S + C - 1) / C * C, T = L + S
+        let Sp = (S + CA - 1) / CA * CA, T = L + S  // CA is a multiple of C
         let ang = ditAngles(L: L, h: hh, w: ww)
         let nb = blockCount
         // ---- text prefix (t = 0 modulation, causal), per-block K/V kept for all steps

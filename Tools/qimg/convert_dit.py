@@ -186,6 +186,9 @@ if __name__ == "__main__":
     ap.add_argument("--sizes", default="256,512,768,1024")
     ap.add_argument("--lp", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=128)
+    ap.add_argument("--attn-chunk", type=int, default=None,
+                    help="image-attention query chunk (multiple of --chunk; Swift engine key attn_chunk). "
+                         "Measured on M4: --chunk 64 --attn-chunk 128 is 25%% faster per block than 128/128")
     ap.add_argument("--blocks", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--quant", default=None, help="GPTQ-LUT dir (models/quant/dit_gptqN) instead of plain k-means")
@@ -201,6 +204,9 @@ if __name__ == "__main__":
     man = json.load(open(mpath)) if os.path.exists(mpath) else {"programs": {}}
     man.update({"kind": "dit", "bits": a.bits, "group": a.group, "sizes": sizes, "lp": a.lp, "chunk": a.chunk,
                 "sigmas": SIGMAS, "t_rows": tab["t"], "attn": {}})
+    if a.attn_chunk:
+        assert a.attn_chunk % a.chunk == 0, "--attn-chunk must be a multiple of --chunk"
+        man["attn_chunk"] = a.attn_chunk
     for e in build_io(g, a.chunk, a.lp, out):
         man["programs"][e["name"]] = e
     for T in sorted({a.lp} | {a.lp + (s // 16) ** 2 for s in sizes}):
