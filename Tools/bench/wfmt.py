@@ -382,6 +382,8 @@ def prep(fmt):
     ref = np.load(refp)
     q = {}
     sizes = [C for C in e.get("sizes", SIZES) if 512 % C == 0]
+    if not sizes:  # e.g. C = 96: timing only
+        p.close(); json.dump(r, open(rp, "w"), indent=1); print(fmt, "compiled (no quality run)"); return
     for C in sizes:
         o = run_outputs(p, I, C)
         q[C] = {k: stats(o[k], ref[k], 0 if k == "dx" else 1) for k in ("q", "k", "v", "dx")}
@@ -390,6 +392,7 @@ def prep(fmt):
         else:
             q[f"c{C}_vs_c{sizes[0]}"] = {k: stats(o[k], o128[k], 0 if k == "dx" else 1) for k in ("q", "k", "v", "dx")}
     r["quality"] = {str(k): v for k, v in q.items()}
+    r["quality"].setdefault("128", q[sizes[0]])
     p.close()
     json.dump(r, open(rp, "w"), indent=1)
     s = q[sizes[0]]
@@ -431,7 +434,7 @@ def blockbench(fmts, reps, post_c=(128,), T=3140):
     import tempfile
     from ane import Program
     sys.argv = ["x"]
-    C = 128
+    C = int(os.environ.get("WFMT_ATTN_C", "128"))  # attention query chunk
     d = tempfile.mkdtemp(dir=OUT)
     from mil import HEADER
     body = f"""    func p0_attn<ios18>(tensor<fp16, [1, 32, {C}, 128]> a_q, tensor<fp16, [1, 32, {T}, 128]> b_k, tensor<fp16, [1, 32, {T}, 128]> c_v) {{
@@ -459,23 +462,25 @@ def blockbench(fmts, reps, post_c=(128,), T=3140):
     for fmt in fmts:
         p = load(fmt)
         sizes = p.entry.get("sizes", SIZES)
-        q, _ = set_inputs(p, I, 128, 0)
-        for pc in post_c:
+        qc = 128 if 128 in sizes else sizes[0]
+        q, _ = set_inputs(p, I, qc, 0)
+        for pc in (post_c if 128 in sizes else sizes):
             _, po = set_inputs(p, I, pc, 0)
             best = None
             for _ in range(reps):
                 t = [0.0, 0.0, 0.0]
-                for c in range(24):
+                for c in range(TOK // qc):
                     t0 = time.perf_counter(); p.eval(q); t[0] += time.perf_counter() - t0
-                for c in range(24):
-                    t0 = time.perf_counter(); attn.eval("p0_attn"); t[1] += time.perf_counter() - t0
+                for c in range(TOK // max(C, pc)):
+                    for _ in range(max(1, pc // C)):
+                        t0 = time.perf_counter(); attn.eval("p0_attn"); t[1] += time.perf_counter() - t0
                     t0 = time.perf_counter()
-                    for _ in range(128 // pc):
+                    for _ in range(max(1, C // pc)):
                         p.eval(po)
                     t[2] += time.perf_counter() - t0
                 best = t if best is None or sum(t) < sum(best) else best
             tot = sum(best)
-            print(f"{fmt:28s} post C={pc:4d}: qkv {best[0]*1e3:.1f}  attn {best[1]*1e3:.1f}  post {best[2]*1e3:.1f}  "
+            print(f"{fmt:28s} qkv C={qc:4d} post C={pc:4d}: qkv {best[0]*1e3:.1f}  attn {best[1]*1e3:.1f}  post {best[2]*1e3:.1f}  "
                   f"= {tot*1e3:.1f} ms/block -> x32 = {tot*32:.2f} s/step", flush=True)
         p.close()
     attn.close()
@@ -484,13 +489,13 @@ def blockbench(fmts, reps, post_c=(128,), T=3140):
 def table():
     rows = []
     for fn in sorted(os.listdir(os.path.join(OUT, "res"))):
-        if not fn.endswith(".json"):
+        if not fn.endswith(".json") or fn.startswith("._") or "@" in fn:
             continue
         r = json.load(open(os.path.join(OUT, "res", fn)))
         rows.append(r)
     wb = lambda r, ph: r["weight_bytes"] * (PARAMS[ph] / sum(PARAMS.values()))  # noqa: E731  (approx split)
     print(f"{'fmt':12s} {'MB':>6s} {'bpw':>5s} | {'qkv128':>7s} {'qkv512':>7s} {'post128':>7s} {'post512':>7s} ms/3072tok | "
-          f"{'TF q128':>7s} {'TF p128':>7s} {'TF p512':>7s} {'GB/s p128':>9s} | {'werr':>6s} {'cos q':>8s} {'cos dx':>8s} {'rel dx':>7s}")
+          f"{'TF q128':>7s} {'TF p128':>7s} {'TF p512':>7s} {'GB/s p128':>9s} | {'werr':>6s} {'relc q':>8s} {'relc dx':>8s}")
     for r in rows:
         if not r.get("accepted"):
             print(f"{r['fmt']:12s} {r['weight_bytes'] / 1e6:6.0f}  REJECTED: {r.get('error', '')[:120]}")
@@ -498,12 +503,12 @@ def table():
         t = r.get("time_ms", {})
         g = lambda k: t.get(k, float("nan"))  # noqa: E731
         bpw = r["weight_bytes"] * 8 / sum(PARAMS.values())
-        qq = r["quality"]["128"]
+        qq = r["quality"]["128"]; dxr = qq["dx"]["rel_c"]; qr = qq["q"]["rel_c"]
         werr = np.mean(list(r["werr"].values()))
         print(f"{r['fmt']:12s} {r['weight_bytes'] / 1e6:6.0f} {bpw:5.2f} | {g('qkv_128'):7.1f} {g('qkv_512'):7.1f} {g('post_128'):7.1f} "
               f"{g('post_512'):7.1f}            | {FLOPS['qkv'] / g('qkv_128') / 1e9:7.2f} {FLOPS['post'] / g('post_128') / 1e9:7.2f} "
               f"{FLOPS['post'] / g('post_512') / 1e9:7.2f} {wb(r, 'post') * (TOK / 128) / g('post_128') / 1e6:9.1f} | "
-              f"{werr:6.4f} {qq['q']['cos']:8.5f} {qq['dx']['cos']:8.5f} {qq['dx']['rel']:7.4f}")
+              f"{werr:6.4f} {qr:8.4f} {dxr:8.4f}")
 
 
 if __name__ == "__main__":
