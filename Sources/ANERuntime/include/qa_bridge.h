@@ -22,6 +22,11 @@ int qa_compile_count(void);
 void *qa_surface_new(uint64_t bytes, void **ptr);
 void qa_surface_free(void *s);
 void qa_bind(void *h, int proc, int isOut, int i, void *surf);
+/// Bind with a byte offset into the surface (several chunk tensors inside one big surface, zero-copy).
+void qa_bind_offset(void *h, int proc, int isOut, int i, void *surf, uint64_t off);
+/// Save the current bindings of a procedure as a request; evaluate a saved request (no rebinding cost per chunk).
+int qa_snapshot(void *h, int proc);
+int qa_eval_snapshot(void *h, int proc, int idx);
 #ifdef __cplusplus
 }
 #endif

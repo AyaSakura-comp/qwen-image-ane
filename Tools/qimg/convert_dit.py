@@ -73,13 +73,40 @@ def post_fn(fn, C):
     fn.output("o_x")
 
 
+def fused_post_fn(fn, C, TB):
+    """p1_f<TB>: attention of one query chunk against a bucket of TB keys ([Lp text slots | Sp image rows], additive
+    key mask j_mask [1, 1, 1, TB]) fused with p1_post: one eval per chunk, attention output stays on chip."""
+    sc = fn.matmul("a_q", "b_k", [1, NH, C, TB], ty_=True)
+    sc = fn.add(sc, "j_mask", [1, NH, C, TB])
+    o = fn.matmul(fn.softmax(sc, [1, NH, C, TB]), "c_v", [1, NH, C, HD])
+    o = fn.reshape(fn.transpose(o, [0, 2, 1, 3], [1, C, NH, HD]), [1, C, H])
+    o = fn.mul(fn.linear(o, "wo", [1, C, H]), "g_g1", [1, C, H])
+    x1 = fn.add("d_x", o, [1, C, H])
+    xm = fn.mul(fn.layer_norm(x1, [-1], 1e-6, [1, C, H]), "h_s2", [1, C, H])
+    gt = fn.linear(xm, "wg", [1, C, F])
+    up = fn.linear(xm, "wu", [1, C, F])
+    m = fn.mul(fn.linear(fn.mul(fn.silu(gt, [1, C, F]), up, [1, C, F]), "wd", [1, C, H]), "i_g2", [1, C, H])
+    fn.add(x1, m, [1, C, H], name="o_x")
+    fn.output("o_x")
+
+
+FUSED_IN = lambda C, TB: [("a_q", [1, NH, C, HD]), ("b_k", [1, NH, TB, HD]), ("c_v", [1, NH, TB, HD]), ("d_x", [1, C, H]),  # noqa: E731
+                          ("g_g1", [1, 1, H]), ("h_s2", [1, 1, H]), ("i_g2", [1, 1, H]), ("j_mask", [1, 1, 1, TB])]
 QKV_IN = lambda C: [("a_x", [1, C, H]), ("d_cos", [1, C, 1, HD]), ("e_sin", [1, C, 1, HD]), ("f_s1", [1, 1, H])]  # noqa: E731
 QKV_OUT = lambda C: [("o0_k", [1, NH, C, HD]), ("o1_v", [1, NH, C, HD]), ("o2_q", [1, NH, C, HD])]  # noqa: E731
 POST_IN = lambda C: [("a_x", [1, C, H]), ("b_o", [1, C, H]), ("g_g1", [1, 1, H]), ("h_s2", [1, 1, H]), ("i_g2", [1, 1, H])]  # noqa: E731
 POST_OUT = lambda C: [("o_x", [1, C, H])]  # noqa: E731
 
 
-def build_block(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
+def fused_procs(C, W, buckets):
+    out = []
+    for TB in buckets:
+        f = Fn(f"p1_f{TB}", FUSED_IN(C, TB), W); fused_post_fn(f, C, TB)
+        out.append((f, proc(f, FUSED_IN(C, TB), POST_OUT(C))))
+    return out
+
+
+def build_block(g, b, C, bits, group, outdir, keep_deq=False, quant=None, buckets=()):
     W = Weights(bits, group)
     p = f"{PX}transformer_blocks.{b}."
     deq = {}
@@ -91,8 +118,9 @@ def build_block(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
         W.fp16("nk", g.get(p + "attn.norm_k.weight")[HEAD_PERM])
         f0 = Fn("p0_qkv", QKV_IN(C), W); qkv_fn(f0, C)
         f1 = Fn("p1_post", POST_IN(C), W); post_fn(f1, C)
-        return save_program(outdir, f"dit_b{b:02d}", [f0, f1], W,
-                            [proc(f0, QKV_IN(C), QKV_OUT(C)), proc(f1, POST_IN(C), POST_OUT(C))]), None
+        fz = fused_procs(C, W, buckets)  # names p1_f<TB> sort before p1_post
+        return save_program(outdir, f"dit_b{b:02d}", [f0] + [f for f, _ in fz] + [f1], W,
+                            [proc(f0, QKV_IN(C), QKV_OUT(C))] + [pp for _, pp in fz] + [proc(f1, POST_IN(C), POST_OUT(C))]), None
     deq["wq"] = W.lut("wq", g.get(p + "attn.to_q.weight")[ROW_PERM])
     deq["wk"] = W.lut("wk", g.get(p + "attn.to_k.weight")[ROW_PERM])
     deq["wv"] = W.lut("wv", g.get(p + "attn.to_v.weight"))
@@ -189,6 +217,8 @@ if __name__ == "__main__":
     ap.add_argument("--blocks", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--quant", default=None, help="GPTQ-LUT dir (models/quant/dit_gptqN) instead of plain k-means")
+    ap.add_argument("--fuse-attn", action="store_true",
+                    help="add p1_f<TB> (attention + post fused) per size, TB = lp + chunk-padded image tokens")
     a = ap.parse_args()
     sizes = [int(s) for s in a.sizes.split(",")]
     out = a.out or os.path.join(MODELS, "ane", f"dit_lut{a.bits}")
@@ -211,7 +241,8 @@ if __name__ == "__main__":
     blocks = range(NL) if a.blocks is None else [int(x) for x in a.blocks.split(",")]
     for b in blocks:
         t0 = time.time()
-        e, _ = build_block(g, b, a.chunk, a.bits, a.group, out, quant=a.quant)
+        bk = sorted({a.lp + ((s // 16) ** 2 + a.chunk - 1) // a.chunk * a.chunk for s in sizes}) if a.fuse_attn else ()
+        e, _ = build_block(g, b, a.chunk, a.bits, a.group, out, quant=a.quant, buckets=bk)
         man["programs"][e["name"]] = e
         json.dump(man, open(mpath, "w"), indent=1)
         print(f"block {b}: {e['weight_bytes'] / 1e6:.0f} MB in {time.time() - t0:.1f}s", flush=True)

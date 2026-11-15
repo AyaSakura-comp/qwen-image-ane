@@ -54,6 +54,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSString *> *)outputNames:(int)p;
 /// Replace a procedure's input/output surface (e.g. one buffer shared by many programs); rebuilds the request.
 - (void)bindSurface:(IOSurfaceRef)surf isOutput:(BOOL)isOut index:(int)i procedure:(int)p;
+/// Same, with the tensor starting `off` bytes into the surface (_ANEIOSurfaceObject startOffset).
+/// Keep the current request (with its bindings) of procedure p; returns its index for evalSnapshot.
+- (int)snapshotRequest:(int)p;
+- (BOOL)evalSnapshot:(int)idx procedure:(int)p error:(NSError **)error;
+- (void)bindSurface:(IOSurfaceRef)surf offset:(uint64_t)off isOutput:(BOOL)isOut index:(int)i procedure:(int)p;
 @property (nonatomic, readonly) double compileSeconds;
 /// YES when aned already had the compiled program (compile was skipped).
 @property (nonatomic, readonly) BOOL loadedFromCache;

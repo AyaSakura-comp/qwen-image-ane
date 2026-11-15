@@ -24,6 +24,9 @@ _lib.qa_surface_new.restype = C.c_void_p
 _lib.qa_surface_new.argtypes = [C.c_uint64, C.POINTER(C.c_void_p)]
 _lib.qa_surface_free.argtypes = [C.c_void_p]
 _lib.qa_bind.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_void_p]
+_lib.qa_bind_offset.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_void_p, C.c_uint64]
+_lib.qa_snapshot.argtypes = [C.c_void_p, C.c_int]
+_lib.qa_eval_snapshot.argtypes = [C.c_void_p, C.c_int, C.c_int]
 
 
 class SurfacePool:
@@ -104,6 +107,22 @@ class Program:
         _lib.qa_bind(self.h, pi, io, i, h)
         self.views[(proc, name)] = self._view(ptr, pi, io, i, s, f"{self.entry['name']}/{proc}/{name}")
         return self.views[(proc, name)]
+
+    def bind_offset(self, pool, proc, name, key, nbytes, offset):
+        """Bind this slot to `offset` bytes into the pool surface `key` (allocated with nbytes if new)."""
+        pi, io, i, s = self.slots[(proc, name)]
+        h, ptr = pool.get(key, nbytes)
+        _lib.qa_bind_offset(self.h, pi, io, i, h, offset)
+        self.views[(proc, name)] = self._view(ptr + offset, pi, io, i, s, f"{self.entry['name']}/{proc}/{name}")
+        return self.views[(proc, name)]
+
+    def snapshot(self, proc):
+        """Remember the current bindings of proc as a request; returns an index for eval_snapshot."""
+        return _lib.qa_snapshot(self.h, self.pidx[proc])
+
+    def eval_snapshot(self, proc, idx):
+        if _lib.qa_eval_snapshot(self.h, self.pidx[proc], idx) != 0:
+            raise RuntimeError(f"eval failed: {self.entry['name']}/{proc}#{idx}")
 
     def _view(self, ptr, pi, io, i, shape, tag):
         lay = (C.c_int64 * 8)()

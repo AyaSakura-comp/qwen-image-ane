@@ -67,3 +67,15 @@ void qa_surface_free(void *s) { if (s) CFRelease((IOSurfaceRef)s); }
 void qa_bind(void *h, int proc, int isOut, int i, void *surf) {
     [(__bridge ANEProgram *)h bindSurface:(IOSurfaceRef)surf isOutput:isOut index:i procedure:proc];
 }
+void qa_bind_offset(void *h, int proc, int isOut, int i, void *surf, uint64_t off) {
+    [(__bridge ANEProgram *)h bindSurface:(IOSurfaceRef)surf offset:off isOutput:isOut index:i procedure:proc];
+}
+int qa_snapshot(void *h, int proc) { return [(__bridge ANEProgram *)h snapshotRequest:proc]; }
+int qa_eval_snapshot(void *h, int proc, int idx) {
+    @autoreleasepool {
+        NSError *e = nil;
+        BOOL ok = [(__bridge ANEProgram *)h evalSnapshot:idx procedure:proc error:&e];
+        if (!ok) fprintf(stderr, "qa_eval_snapshot: %s\n", e.description.UTF8String);
+        return ok ? 0 : -1;
+    }
+}

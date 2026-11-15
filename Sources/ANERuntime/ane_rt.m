@@ -87,6 +87,7 @@ static double now_s(void) {
 @property (nonatomic, assign) int procIndex;
 @property (nonatomic, strong) NSArray<NSDictionary *> *inLayouts;
 @property (nonatomic, strong) NSArray<NSDictionary *> *outLayouts;
+@property (nonatomic, strong) NSMutableArray *saved;  // snapshots of `request` (per-chunk surface bindings)
 @end
 @implementation ANEProc
 - (void)dealloc {
@@ -314,19 +315,38 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
 }
 
 - (void)bindSurface:(IOSurfaceRef)surf isOutput:(BOOL)isOut index:(int)i procedure:(int)p {
+    [self bindSurface:surf offset:0 isOutput:isOut index:i procedure:p];
+}
+
+- (void)bindSurface:(IOSurfaceRef)surf offset:(uint64_t)off isOutput:(BOOL)isOut index:(int)i procedure:(int)p {
     ANEProc *pr = _procs[p];
-    id obj = ((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), surf);
+    id obj = off ? ((id(*)(Class, SEL, IOSurfaceRef, id))objc_msgSend)(gIO, @selector(objectWithIOSurface:startOffset:), surf, @(off))
+                 : ((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(gIO, @selector(objectWithIOSurface:), surf);
     CFRetain(surf);
     if (isOut) {
         CFRelease(pr.outs[i]); pr.outs[i] = surf; pr.wOut[i] = obj;
-        pr.outPtrs[i] = IOSurfaceGetBaseAddress(surf);
+        pr.outPtrs[i] = (uint8_t *)IOSurfaceGetBaseAddress(surf) + off;
     } else {
         CFRelease(pr.ins[i]); pr.ins[i] = surf; pr.wIn[i] = obj;
-        pr.inPtrs[i] = IOSurfaceGetBaseAddress(surf);
+        pr.inPtrs[i] = (uint8_t *)IOSurfaceGetBaseAddress(surf) + off;
     }
     pr.request = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(gReq,
         @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
         pr.wIn, pr.iIn, pr.wOut, pr.iOut, nil, nil, @(pr.procIndex));
+}
+
+- (int)snapshotRequest:(int)p {
+    ANEProc *pr = _procs[p];
+    if (!pr.saved) pr.saved = [NSMutableArray array];
+    [pr.saved addObject:pr.request];
+    return (int)pr.saved.count - 1;
+}
+
+- (BOOL)evalSnapshot:(int)idx procedure:(int)pi error:(NSError **)error {
+    NSError *e = nil;
+    BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(_model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, _procs[pi].saved[idx], &e);
+    if (!ok && error) *error = e;
+    return ok;
 }
 
 - (BOOL)eval:(int)pi error:(NSError **)error {
