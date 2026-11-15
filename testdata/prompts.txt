@@ -1,0 +1,2 @@
+# Test prompts (1080p 3:2 = 1632x1088 generated, saved also as 1620x1080). First line is the main reference.
+bunny	anime illustration, a cheerful bunny girl with long silver hair, fluffy white rabbit ears and big red eyes, wearing an oversized pastel pink hoodie with a carrot pattern, holding a cup of tea, sitting by a sunny window with cherry blossoms outside, soft lighting, highly detailed, vibrant colors, 2D anime style

@@ -1,0 +1,11 @@
+._*
+.DS_Store
+models/
+build/
+.build/
+.venv/
+out/
+*.xcodeproj
+__pycache__/
+*.pyc
+Tools/probe/qprobe
