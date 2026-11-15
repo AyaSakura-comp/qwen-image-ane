@@ -207,6 +207,30 @@ class Fn:
             return self.mul(a, weight, shape, name)
         return a
 
+    def split(self, x, axis, sizes, shapes, names=None):
+        ax = self.int1(axis)
+        ss = self.ints(sizes)
+        names = names or [self._v("p") for _ in sizes]
+        lhs = ", ".join(f"{ty(s)} {n}" for n, s in zip(names, shapes))
+        self.line(f'{lhs} = split(axis = {ax}, split_sizes = {ss}, x = {x})[name = string("{names[0]}")];')
+        return names
+
+    def rms_norm_rsq(self, x, shape, weight=None, eps=1e-6, prescale=1 / 16, name=None):
+        """RMSNorm over the last axis as x * rsqrt(sum((x*c)^2) + eps*n*c^2); the caller folds sqrt(n)*c into `weight`.
+        ~5x cheaper on the ANE than the concat trick. The ANE keeps the sum of squares in a wide format (probe:
+        exact up to rms 524 even without pre-scale); the 1/16 pre-scale keeps it inside fp16 anyway up to rms ~360."""
+        n = shape[-1]
+        r_shape = list(shape[:-1]) + [1]
+        xs = self.mul(x, self.scalar(prescale), shape) if prescale != 1 else x
+        ax = self.ints([-1])
+        kd = self.boolc(True)
+        ss = self.op(r_shape, f"reduce_sum_square(axes = {ax}, keep_dims = {kd}, x = {xs})")
+        e = self.scalar(eps * n * prescale * prescale)
+        r = self.op(r_shape, f"rsqrt(epsilon = {e}, x = {ss})")
+        if weight is None:
+            return self.mul(x, r, shape, name)
+        return self.mul(self.mul(x, r, shape), weight, shape, name)
+
     def rope_half(self, x, shape, cos, sin):
         """rotate-half RoPE on last axis; cos/sin broadcast ([.., S, 1, hd])."""
         hd = shape[-1]

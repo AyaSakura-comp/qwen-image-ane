@@ -48,6 +48,35 @@ def proc(fn, ins, outs):
 
 
 # ------------------------------------------------------------------------------------------------ blocks
+# FAST (default): one fused [wk; wv; wq] linear + split, per-head RMSNorm via reduce_sum_square/rsqrt (norm weights
+# carry sqrt(HD)/16), fused [wg; wu] FFN linear + split. Same inputs/outputs as the legacy programs; on the M4 ANE
+# p0_qkv 2.23 -> 1.23 ms and p1_post 5.42 -> 4.08 ms per 128-token chunk (Tools/bench/ew_exp.py).
+FAST = os.environ.get("QIMG_DIT_LEGACY", "0") != "1"
+RMS_PRESCALE = 1 / 16
+
+
+def qkv_fn_fast(fn, C):
+    s4, st = [1, C, NH, HD], [1, NH, C, HD]
+    xm = fn.mul(fn.layer_norm("a_x", [-1], 1e-6, [1, C, H]), "f_s1", [1, C, H])
+    lk, lv, lq = fn.split(fn.linear(xm, "wkvq", [1, C, 3 * H]), -1, [H, H, H], [[1, C, H]] * 3)
+    for t, nw, out in ((lk, "nk", "o0_k"), (lq, "nq", "o2_q")):
+        t = fn.rms_norm_rsq(fn.reshape(t, s4), s4, weight=nw, prescale=RMS_PRESCALE)
+        fn.transpose(fn.rope_half(t, s4, "d_cos", "e_sin"), [0, 2, 1, 3], st, name=out)
+    fn.transpose(fn.reshape(lv, s4), [0, 2, 1, 3], st, name="o1_v")
+    for o in ("o0_k", "o1_v", "o2_q"):
+        fn.output(o)
+
+
+def post_fn_fast(fn, C):
+    o = fn.mul(fn.linear("b_o", "wo", [1, C, H]), "g_g1", [1, C, H])
+    x1 = fn.add("a_x", o, [1, C, H])
+    xm = fn.mul(fn.layer_norm(x1, [-1], 1e-6, [1, C, H]), "h_s2", [1, C, H])
+    gt, up = fn.split(fn.linear(xm, "wgu", [1, C, 2 * F]), -1, [F, F], [[1, C, F]] * 2)
+    m = fn.mul(fn.linear(fn.mul(fn.silu(gt, [1, C, F]), up, [1, C, F]), "wd", [1, C, H]), "i_g2", [1, C, H])
+    fn.add(x1, m, [1, C, H], name="o_x")
+    fn.output("o_x")
+
+
 def qkv_fn(fn, C):
     s4, st = [1, C, NH, HD], [1, NH, C, HD]
     xm = fn.mul(fn.layer_norm("a_x", [-1], 1e-6, [1, C, H]), "f_s1", [1, C, H])
@@ -79,7 +108,46 @@ POST_IN = lambda C: [("a_x", [1, C, H]), ("b_o", [1, C, H]), ("g_g1", [1, 1, H])
 POST_OUT = lambda C: [("o_x", [1, C, H])]  # noqa: E731
 
 
+def norm_weights(g, p):
+    nq = g.get(p + "attn.norm_q.weight")[HEAD_PERM]
+    nk = g.get(p + "attn.norm_k.weight")[HEAD_PERM]
+    if FAST:  # rms_norm_rsq: weight * sqrt(HD) * prescale; q also carries the 1/sqrt(HD) attention scale
+        return nq * RMS_PRESCALE, nk * math.sqrt(HD) * RMS_PRESCALE
+    return nq / math.sqrt(HD), nk
+
+
+def build_block_fast(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
+    W = Weights(bits, group)
+    p = f"{PX}transformer_blocks.{b}."
+    deq = {}
+    if quant:
+        z = np.load(os.path.join(quant, f"blk{b:02d}.npz"))
+        for nm, parts in (("wkvq", ("wk", "wv", "wq")), ("wo", ("wo",)), ("wgu", ("wg", "wu")), ("wd", ("wd",))):
+            idx = b"".join(z[q + "_idx"].tobytes() for q in parts)
+            lut = np.concatenate([z[q + "_lut"] for q in parts])
+            shape = (sum(int(z[q + "_shape"][0]) for q in parts), int(z[parts[0] + "_shape"][1]))
+            W.lut_pre(nm, idx, lut, shape, bits, group)
+    else:
+        kvq = W.lut("wkvq", np.concatenate([g.get(p + "attn.to_k.weight")[ROW_PERM], g.get(p + "attn.to_v.weight"),
+                                            g.get(p + "attn.to_q.weight")[ROW_PERM]]))
+        deq["wk"], deq["wv"], deq["wq"] = kvq[:H], kvq[H:2 * H], kvq[2 * H:]
+        deq["wo"] = W.lut("wo", g.get(p + "attn.to_out.0.weight"))
+        gu = W.lut("wgu", g.get(p + "img_mlp.gate_up.weight"))
+        deq["wg"], deq["wu"] = gu[:F], gu[F:]
+        deq["wd"] = W.lut("wd", g.get(p + "img_mlp.out.weight"))
+    nq, nk = norm_weights(g, p)
+    W.fp16("nq", nq)
+    W.fp16("nk", nk)
+    f0 = Fn("p0_qkv", QKV_IN(C), W); qkv_fn_fast(f0, C)
+    f1 = Fn("p1_post", POST_IN(C), W); post_fn_fast(f1, C)
+    e = save_program(outdir, f"dit_b{b:02d}", [f0, f1], W,
+                     [proc(f0, QKV_IN(C), QKV_OUT(C)), proc(f1, POST_IN(C), POST_OUT(C))])
+    return e, (deq if keep_deq and not quant else None)
+
+
 def build_block(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
+    if FAST:
+        return build_block_fast(g, b, C, bits, group, outdir, keep_deq, quant)
     W = Weights(bits, group)
     p = f"{PX}transformer_blocks.{b}."
     deq = {}
