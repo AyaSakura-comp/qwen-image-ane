@@ -32,6 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary *)hashesForMIL:(NSString *)mil weights:(nullable NSData *)weights;
 /// Cache check from the hashes alone (no weight file needed, nothing hashed).
 + (BOOL)isCompiledMIL:(NSString *)mil hashes:(NSDictionary *)hashes;
++ (BOOL)purgeCompiledMIL:(NSString *)mil hashes:(NSDictionary *)hashes;
 /// weights == nil && hashes != nil: load an already-compiled program without its weight file (fails if not cached).
 + (nullable instancetype)compileMIL:(NSString *)mil
                             weights:(nullable NSData *)weights

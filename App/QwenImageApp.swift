@@ -66,7 +66,42 @@ final class GeneratorModel: ObservableObject {
         else { try? line.data(using: .utf8)!.write(to: url) }
     }
 
+    /// Models shipped inside the app (AppModels/, made by Tools/make_app_bundle.sh) are cloned into Documents/models
+    /// (APFS clone: no extra space) once per bundle build, so the engine and Prepare see one directory. Weight files
+    /// pushed from the Mac or already compiled-and-deleted are left alone.
+    /// The app bundle carries the weights too (make_app_bundle.sh --with-weights): keep the (free, cloned) weight files
+    /// after Prepare so a purged aned cache can always be rebuilt on the phone without the Mac.
+    var bundleHasWeights: Bool {
+        Bundle.main.url(forResource: "AppModels", withExtension: nil).map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("with_weights").path) } ?? false
+    }
+
+    func installBundledModels() {
+        guard let src = Bundle.main.url(forResource: "AppModels", withExtension: nil),
+              let id = try? String(contentsOf: src.appendingPathComponent("bundle_id.txt"), encoding: .utf8) else { return }
+        let fm = FileManager.default
+        let marker = modelsDir.appendingPathComponent(".bundle_id")
+        if (try? String(contentsOf: marker, encoding: .utf8)) == id { return }
+        var n = 0, bytes = 0
+        let en = fm.enumerator(at: src, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey])
+        while let u = en?.nextObject() as? URL {
+            let rel = String(u.path.dropFirst(src.path.count + 1))
+            if rel == "bundle_id.txt" || rel == "with_weights" { continue }
+            let dst = modelsDir.appendingPathComponent(rel)
+            let rv = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if rv?.isDirectory == true { try? fm.createDirectory(at: dst, withIntermediateDirectories: true); continue }
+            if rel == "qimage.json" || rel.hasSuffix("manifest.json") || !fm.fileExists(atPath: dst.path) {
+                try? fm.removeItem(at: dst)
+                if (try? fm.copyItem(at: u, to: dst)) != nil { n += 1; bytes += rv?.fileSize ?? 0 }
+            }
+        }
+        try? id.write(to: marker, atomically: true, encoding: .utf8)
+        note(String(format: "installed %d bundled model files (%.2f GB, cloned)", n, Double(bytes) / 1e9))
+    }
+
     func onLaunch() {
+        try? FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        installBundledModels()
         if modelsPresent, let p = try? ANEPreparer(modelsDir: modelsDir), let r = p.lastReport {
             prepared = r.failed == 0
             cacheLine = "Prepared \(r.total) programs (\(r.compiled) compiled, \(r.cached) cached) on \(r.date.formatted(date: .abbreviated, time: .shortened))"
@@ -82,7 +117,19 @@ final class GeneratorModel: ObservableObject {
         if let i = a.firstIndex(of: "--prompt"), i + 1 < a.count { prompt = a[i + 1] }
         exitAfter = a.contains("--exit-after")
         note("launch: \(storageLine())")
-        if a.contains("--diag") || a.contains("--status") { checkCache() }
+        if a.contains("--purge") {
+            let dir = modelsDir
+            JobRunner.thread { [weak self] in
+                let r = ANEPreparer.purgeAll(modelsDir: dir)
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.note("QIMG_PURGED \(r.purged)/\(r.total) programs from aned's cache (\(r.dirs.joined(separator: ", "))); \(self.storageLine())")
+                    self.prepared = false; self.cacheLine = "ANE cache purged — run Prepare"
+                    if self.exitAfter { exit(0) }
+                }
+            }
+        }
+        else if a.contains("--diag") || a.contains("--status") { checkCache() }
         else if a.contains("--prepare") { prepare(thenGenerate: a.contains("--auto-generate")) }
         else if a.contains("--auto-generate") { generate() }
         else { checkCache(exitWhenDone: false) }
@@ -121,7 +168,7 @@ final class GeneratorModel: ObservableObject {
 
     /// Fast cache check by the precomputed hashes (no weight files read).
     func checkCache(exitWhenDone: Bool = true) {
-        guard modelsPresent, !running else { return }
+        guard modelsPresent, !running else { if exitAfter && exitWhenDone { exit(0) }; return }
         cacheLine = "Checking ANE cache…"
         let dir = modelsDir
         JobRunner.thread { [weak self] in
@@ -145,14 +192,14 @@ final class GeneratorModel: ObservableObject {
     func prepare(thenGenerate: Bool = false) {
         guard !running, modelsPresent else { return }
         begin("Preparing ANE programs")
-        let dir = modelsDir
+        let dir = modelsDir, keepWeights = bundleHasWeights
         JobRunner.shared.start(title: "Preparing Neural Engine", subtitle: "Compiling programs (one time)",
                                onMode: { bg in Task { @MainActor in self.background = bg } }) { [weak self] job in
             Task { @MainActor in self?.currentJob = job }
             do {
                 let prep = try ANEPreparer(modelsDir: dir)
                 var lastName = ""
-                let r = try prep.prepare(deleteWeights: true, shouldCancel: { job.cancelled }) { i, n, name in
+                let r = try prep.prepare(deleteWeights: !keepWeights, shouldCancel: { job.cancelled }) { i, n, name in
                     let f = Double(i) / Double(max(n, 1))
                     job.report(title: "Preparing Neural Engine", stage: "\(i)/\(n) \(name)", fraction: f)
                     Task { @MainActor in

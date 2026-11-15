@@ -16,6 +16,8 @@ int qa_layout(void *h, int proc, int isOut, int i, int64_t *out8);
 double qa_compile_seconds(void *h);
 double qa_load_seconds(void *h);
 int qa_cached(void *h);
+int qa_is_compiled_hash(const char *mil, const char *hashesJSON);
+int qa_purge_hash(const char *mil, const char *hashesJSON);
 void qa_free(void *h);
 int qa_compile_count(void);
 /// Shared surfaces: allocate (returns IOSurfaceRef, *ptr = CPU base address), free, bind into a procedure slot.

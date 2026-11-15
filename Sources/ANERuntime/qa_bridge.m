@@ -67,3 +67,14 @@ void qa_surface_free(void *s) { if (s) CFRelease((IOSurfaceRef)s); }
 void qa_bind(void *h, int proc, int isOut, int i, void *surf) {
     [(__bridge ANEProgram *)h bindSurface:(IOSurfaceRef)surf isOutput:isOut index:i procedure:proc];
 }
+
+/// 1 = compiled program for (mil, hashes JSON) is in aned's cache. purge: remove it, returns 1 when gone.
+static NSDictionary *qa_json(const char *j) {
+    return [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:j length:strlen(j)] options:0 error:nil];
+}
+int qa_is_compiled_hash(const char *mil, const char *hashesJSON) {
+    return [ANEProgram isCompiledMIL:@(mil) hashes:qa_json(hashesJSON)];
+}
+int qa_purge_hash(const char *mil, const char *hashesJSON) {
+    return [ANEProgram purgeCompiledMIL:@(mil) hashes:qa_json(hashesJSON)];
+}

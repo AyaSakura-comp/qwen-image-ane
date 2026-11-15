@@ -1,0 +1,35 @@
+#!/bin/bash
+# Stage the model files that ship INSIDE the iOS app (AppModels/, a folder resource of the QwenImageANE target).
+#   Tools/make_app_bundle.sh [pack (default models/ane_phone)] [--with-weights]
+# Default: everything except the program weight files (*.bin of the ANE programs) — manifests, MIL, tokenizer,
+# Q4_K embeddings, modulation tables. The weights are pushed in batches by Tools/push_models.sh, compiled once and
+# deleted, so the phone keeps ~1x the weights; weights inside the app bundle could never be deleted after compiling
+# (2x the storage). --with-weights bundles them too (app works without the Mac push; needs ~2x the pack on the device).
+# Manifests + MIL of other packs (models/ane, older stages) are added as stale_* dirs so the app's --purge can remove
+# their compiled programs from aned's cache.
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PACK=${1:-$ROOT/models/ane_phone}; WITH=0; [ "$2" = "--with-weights" ] && WITH=1
+OUT=$ROOT/AppModels
+rm -rf "$OUT"; mkdir -p "$OUT"
+cp "$PACK/qimage.json" "$OUT/"
+read TE DIT VAE < <(python3 -c "import json;c=json.load(open('$PACK/qimage.json'));print(c['te'],c['dit'],c['vae'])")
+for d in $TE $DIT $VAE; do
+  mkdir -p "$OUT/$d"
+  progbins=$(python3 -c "import json;m=json.load(open('$PACK/$d/manifest.json'));print(' '.join(e['bin'] for e in m['programs'].values() if e.get('bin')))")
+  for f in $(ls "$PACK/$d"); do
+    case " $progbins " in *" $f "*) [ $WITH = 1 ] || continue;; esac
+    case "$f" in *.npy|._*) continue;; esac
+    cp "$PACK/$d/$f" "$OUT/$d/$f"
+  done
+done
+# stale stages: only manifest + MIL (for --purge)
+for s in $ROOT/models/ane/te_lut8 $ROOT/models/ane/dit_lut8 $ROOT/models/ane/vae_lut8 $PACK/dit_lut4; do
+  [ -f "$s/manifest.json" ] || continue
+  n=stale_$(basename "$(dirname "$s")")_$(basename "$s"); mkdir -p "$OUT/$n"
+  cp "$s/manifest.json" "$OUT/$n/"; cp "$s"/*.mil "$OUT/$n/" 2>/dev/null || true
+done
+find "$OUT" -name '._*' -delete
+date +%s > "$OUT/bundle_id.txt"
+[ $WITH = 1 ] && touch "$OUT/with_weights"
+du -sh "$OUT" "$OUT"/*

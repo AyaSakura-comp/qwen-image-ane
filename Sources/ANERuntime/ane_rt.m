@@ -162,6 +162,19 @@ static id make_model(NSData *milData, NSData *weights, NSString *weightsHash, NS
     }
 }
 
+/// Remove a compiled program from aned's cache (by hash; no weights needed). Returns YES when it is gone afterwards.
+/// Compiled programs live in aned's own store and survive deleting the app, so this is the only way to free them.
++ (BOOL)purgeCompiledMIL:(NSString *)mil hashes:(NSDictionary *)h {
+    if (!ane_load()) return NO;
+    @autoreleasepool {
+        id mdl = make_model([mil dataUsingEncoding:NSUTF8StringEncoding], nil, h[@"weights_hash"], h[@"per_file_hashes"], h[@"hex"]);
+        if (!mdl) return NO;
+        if (!((BOOL(*)(id, SEL))objc_msgSend)(mdl, @selector(compiledModelExists))) return YES;
+        if ([mdl respondsToSelector:@selector(purgeCompiledModel)]) ((void(*)(id, SEL))objc_msgSend)(mdl, @selector(purgeCompiledModel));
+        return !((BOOL(*)(id, SEL))objc_msgSend)(mdl, @selector(compiledModelExists));
+    }
+}
+
 + (instancetype)compileMIL:(NSString *)mil weights:(NSData *)weights procedures:(NSArray<NSDictionary *> *)procs error:(NSError **)error {
     return [self compileMIL:mil weights:weights hashes:nil procedures:procs error:error];
 }

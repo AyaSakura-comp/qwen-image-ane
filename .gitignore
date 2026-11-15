@@ -12,3 +12,4 @@ Tools/probe/qprobe
 QwenImageANE.xcodeproj/
 .swiftpm/
 build/device/
+AppModels/
