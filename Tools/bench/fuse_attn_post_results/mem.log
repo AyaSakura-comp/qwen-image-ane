@@ -1,0 +1,17 @@
+[ane_lock] waited 74s
+attn_exact     rep 0: load +     2 MB, first eval +   106 MB
+attn_exact     rep 1: load +     2 MB, first eval +   106 MB
+attn_mask_TB   rep 0: load +     2 MB, first eval +   112 MB
+attn_mask_TB   rep 1: load +     2 MB, first eval +   112 MB
+pack_block     rep 0: load +   112 MB, first eval +    13 MB
+pack_block     rep 1: load +   112 MB, first eval +    12 MB
+fused_exact    rep 0: load +    88 MB, first eval +   107 MB
+fused_exact    rep 1: load +    87 MB, first eval +   107 MB
+fused_mask_TB  rep 0: load +    87 MB, first eval +   114 MB
+fused_mask_TB  rep 1: load +    87 MB, first eval +   113 MB
+fused_tm_TB    rep 0: load +    87 MB, first eval +   113 MB
+fused_tm_TB    rep 1: load +    87 MB, first eval +   113 MB
+twoproc_TB     rep 0: load +    87 MB, first eval +   115 MB
+twoproc_TB     rep 1: load +   120 MB, first eval +   115 MB
+qkv_tm         rep 0: load +    28 MB, first eval +    10 MB
+qkv_tm         rep 1: load +    27 MB, first eval +    10 MB

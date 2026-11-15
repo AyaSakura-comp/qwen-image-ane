@@ -1,0 +1,22 @@
+[ane_lock] waited 147s
+attn_exact (eval)                                          96.5 ms / block (24 chunks)  -> x32  3.09 s/step
+attn_nm_TB (eval)                                         104.2 ms / block (24 chunks)  -> x32  3.33 s/step
+attn_mask_TB (eval)                                       111.7 ms / block (24 chunks)  -> x32  3.58 s/step
+attn_tm_TB (eval)                                         111.8 ms / block (24 chunks)  -> x32  3.58 s/step
+post (eval)                                               131.3 ms / block (24 chunks)  -> x32  4.20 s/step
+attn_exact+post (eval)                                    229.9 ms / block (24 chunks)  -> x32  7.36 s/step
+baseline attn+copy+post (copies)                          238.3 ms / block (24 chunks)  -> x32  7.62 s/step
+fused_exact (eval)                                        222.6 ms / block (24 chunks)  -> x32  7.12 s/step
+fused_exact (copies)                                      226.4 ms / block (24 chunks)  -> x32  7.25 s/step
+fused_mask_TB (eval)                                      199.2 ms / block (24 chunks)  -> x32  6.37 s/step
+fused_mask_TB (copies)                                    202.8 ms / block (24 chunks)  -> x32  6.49 s/step
+fused_tm_TB (eval)                                        200.0 ms / block (24 chunks)  -> x32  6.40 s/step
+fused_tm_TB (copies)                                      203.9 ms / block (24 chunks)  -> x32  6.52 s/step
+twoproc_TB (eval)                                         242.9 ms / block (24 chunks)  -> x32  7.77 s/step
+twoproc_TB (copies, o bound)                              247.2 ms / block (24 chunks)  -> x32  7.91 s/step
+sep progs, o bound (copies)                               230.8 ms / block (24 chunks)  -> x32  7.39 s/step
+FULL block baseline (qkv+attn+post, copies, o bound)      289.2 ms / block (24 chunks)  -> x32  9.25 s/step
+FULL block qkv + fused_exact (copies)                     284.3 ms / block (24 chunks)  -> x32  9.10 s/step
+FULL block qkv + fused_mask_TB (copies)                   264.3 ms / block (24 chunks)  -> x32  8.46 s/step
+  qkv_tm only (eval)                                       45.1 ms / block (24 chunks)  -> x32  1.44 s/step
+  pack p0_qkv only (eval)                                  54.6 ms / block (24 chunks)  -> x32  1.75 s/step

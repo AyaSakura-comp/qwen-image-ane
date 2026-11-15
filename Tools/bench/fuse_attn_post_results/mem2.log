@@ -1,0 +1,5 @@
+[ane_lock] waited 81s
+fused_mask_3200: load +87 MB, first eval +109 MB (programs resident: 1)
+fused_mask_3264: load +87 MB, first eval +111 MB (programs resident: 2)
+fused_mask_3456: load +31 MB, first eval +118 MB (programs resident: 3)
+fused_mask_3584: load +87 MB, first eval +122 MB (programs resident: 4)

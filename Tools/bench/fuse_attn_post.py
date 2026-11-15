@@ -586,6 +586,42 @@ def run_check2():
               f"V {cmp(qkv['p0_qkv', 'o1_v'][0], to_tm(d['V'][:, c * C:(c + 1) * C])[0])}  Q {cmp(qkv['p0_qkv', 'o2_q'][0], d['Q'][c])}")
 
 
+def run_time4(rounds=8):
+    """Interleaved rounds (noise check): baseline attn_exact+p1_post vs fused variants, eval only."""
+    E, E2 = entries(), entries2()
+    base, mod = base_block(); set_post(base, "p1_post", mod)
+    d = dict(np.load(os.path.join(WT, "out/data.npz")))
+    a = Program(E["attn_exact"], OUT); Ke, Ve = kv_exact(d); a.set("p0_attn", "b_k", Ke[None]); a.set("p0_attn", "c_v", Ve[None])
+    a.set("p0_attn", "a_q", d["Q"][0][None])
+    V = {"fused_mask_3328": Program(E["fused_mask_TB"], OUT), "fused_mask_3200": Program(E2["fused_mask_3200"], OUT),
+         "fused_nm_3328": Program(E2["fused_nm_3328"], OUT), "fused_exact": Program(E["fused_exact"], OUT)}
+    for k, pr in V.items():
+        set_post(pr, "p0_fused", mod); tb = pr.slots[("p0_fused", "b_k")][3][2]
+        K = np.zeros((1, NH, tb, HD), np.float16); K[0, :, :T] = Ke
+        Vv = np.zeros((1, NH, tb, HD), np.float16); Vv[0, :, :T] = Ve
+        pr.set("p0_fused", "b_k", K); pr.set("p0_fused", "c_v", Vv); pr.set("p0_fused", "a_q", d["Q"][0][None])
+        pr.set("p0_fused", "d_x", d["x"][:C][None])
+        if ("p0_fused", "j_mask") in pr.slots:
+            m = np.full(tb, NEG, np.float16); m[:T] = 0; pr.set("p0_fused", "j_mask", m.reshape(1, 1, 1, tb))
+    base.set("p1_post", "a_x", d["x"][:C][None])
+    runs = {"baseline": lambda: (a.eval("p0_attn"), base.eval("p1_post"))}
+    for k, pr in V.items():
+        runs[k] = lambda pr=pr: pr.eval("p0_fused")
+    res = {k: [] for k in runs}
+    for r in range(rounds):
+        for k, f in runs.items():
+            best = 1e9
+            for _ in range(3):
+                t0 = time.perf_counter()
+                for c in range(NCH):
+                    f()
+                best = min(best, time.perf_counter() - t0)
+            res[k].append(best * 1e3)
+        print(f"round {r}: " + "  ".join(f"{k} {v[-1]:.1f}" for k, v in res.items()), flush=True)
+    for k, v in res.items():
+        print(f"{k:18s} median {np.median(v):6.1f}  min {min(v):6.1f}  max {max(v):6.1f} ms/block")
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "build"
-    {"build": run_build, "time": run_time, "mem": run_mem, "time2": run_time2, "check2": run_check2, "mem2": run_mem2}[mode]()
+    {"build": run_build, "time": run_time, "mem": run_mem, "time2": run_time2, "check2": run_check2, "mem2": run_mem2, "time4": run_time4}[mode]()

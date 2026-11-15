@@ -1,0 +1,18 @@
+  fap_attn_exact: cached in 0.0s
+  fap_attn_nm_3328: cached in 0.0s
+  fap_attn_mask_3328: cached in 0.0s
+  fap_attn_tm_3328: cached in 0.0s
+  fap_fused_exact: cached in 0.3s
+  fap_fused_mask_3328: cached in 0.3s
+  fap_fused_tm_3328: cached in 0.3s
+  fap_twoproc_3328: cached in 0.3s
+  fap_qkv_tm: cached in 0.3s
+attn_exact (ANE fp16) vs fp32 numpy, chunk 3: cos 0.999998 maxabs 0.006632 (ref max 3.557)
+attn_nm_TB     attention vs attn_exact: cos 0.034778 maxabs 15.66 (ref max 7.445)  (no mask: expected wrong)
+attn_mask_TB   attention vs attn_exact: cos 1.000000 maxabs 0.007812 (ref max 7.445)
+attn_tm_TB     attention vs attn_exact: cos 1.000000 maxabs 0.007812 (ref max 7.445)
+fused_exact    block output vs baseline: cos 1.000000 maxabs 0 (ref max 950.5)  (delta x: cos 1.000000 maxabs 0 (ref max 949.5))
+fused_mask_TB  block output vs baseline: cos 1.000000 maxabs 1 (ref max 950.5)  (delta x: cos 1.000000 maxabs 1 (ref max 949.5))
+fused_tm_TB    block output vs baseline: cos 1.000000 maxabs 1 (ref max 950.5)  (delta x: cos 1.000000 maxabs 1 (ref max 949.5))
+twoproc_TB     block output vs baseline: cos 1.000000 maxabs 1 (ref max 950.5)
+zero-copy qkv_tm+fused_tm full block vs baseline: cos 0.198171 maxabs 950.5 (ref max 950.5)
