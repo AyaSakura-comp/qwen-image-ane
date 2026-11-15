@@ -1,0 +1,16 @@
+[ane_lock] waited 65s
+  program loaded in 2.42s (cached 0)
+  program loaded in 0.19s (cached 0)
+GPU: Apple M4
+qkv in a_x,d_cos,e_sin,f_s1 out o0_k@output,o1_v@output,o2_q@output | post in a_x,b_o,g_g1,h_s2,i_g2 | attn in a_q,b_k,c_v
+numerics after 4 chained blocks (hybrid vs ANE-only; image rows 0..3059):
+  attention out (last block)         cos 0.999787  max|d| 0.0144  (ref rms 0.1859)
+  block output x                     cos 0.999997  max|d| 2.5  (ref rms 6.503)
+  GPU attn vs fp32 rows 0-15         cos 1.000000  max|d| 0.000244  (ref rms 0.1882)
+  GPU attn vs fp32 rows 3040-3055    cos 1.000000  max|d| 0.0002445  (ref rms 0.1896)
+  ANE attn vs fp32 rows 0-15 (ANE chain) cos 0.999789  max|d| 0.0134  (ref rms 0.1882)
+  rep 0: ANE-only 288.0 ms/block | hybrid steady 192.6 ms/block (prologue qkv 58.8, last block post-only 133.3, ANE waited on GPU 3.9 ms total)
+  rep 1: ANE-only 283.8 ms/block | hybrid steady 192.0 ms/block (prologue qkv 57.4, last block post-only 133.0, ANE waited on GPU 3.0 ms total)
+  rep 2: ANE-only 284.4 ms/block | hybrid steady 195.5 ms/block (prologue qkv 57.7, last block post-only 133.7, ANE waited on GPU 5.0 ms total)
+ANE-only: 283.8 ms/block (qkv+memcpy 56.7, attn 95.7, post 131.4)
+hybrid  : 192.0 ms/block steady state -> x32 = 6.14 s/step (ANE-only 9.08)

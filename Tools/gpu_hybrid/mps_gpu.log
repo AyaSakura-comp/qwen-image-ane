@@ -1,0 +1,6 @@
+[ane_lock] waited 165s
+GPU: Apple M4
+GPU attention MPSGraph-SDPA RB=1 NSG=4: one 3072-row dispatch 48.36 ms wall (46.58 GPU, 3.39 TFLOPS); 24 chunk cmdbufs 55.99 ms wall (52.08 GPU first-start..last-end, 2.170 ms/chunk)
+  gpu full vs cpu fp32 rows 0-15     cos 1.000000  max|d| 0.0009682  (ref rms 0.4941)
+  gpu chunk0 vs cpu fp32 rows 0-15   cos 1.000000  max|d| 0.0009682  (ref rms 0.4941)
+  gpu full vs cpu fp32 rows 3056-71  cos 0.000000  max|d| 3.496  (ref rms 0.4951)

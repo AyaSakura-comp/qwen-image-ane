@@ -1,0 +1,12 @@
+[ane_lock] waited 44s
+21:14  up 23:43, 1 user, load averages: 19.46 15.19 12.82
+block 0 720p (24 chunks, T=3140): qkv 55.0 ms  attn 101.8 ms  post 132.3 ms  = 289.2 ms/block  -> x32 = 9.25 s/step
+  program loaded in 0.29s (cached 1)
+  program loaded in 0.01s (cached 1)
+  rep 0: ANE-only 310.5 ms/block | hybrid steady 208.3 ms/block (prologue qkv 57.5, last block post-only 142.3, ANE waited on GPU 24.0 ms total)
+  rep 1: ANE-only 299.4 ms/block | hybrid steady 208.7 ms/block (prologue qkv 58.4, last block post-only 136.8, ANE waited on GPU 19.1 ms total)
+  rep 2: ANE-only 307.4 ms/block | hybrid steady 202.6 ms/block (prologue qkv 55.8, last block post-only 147.9, ANE waited on GPU 24.7 ms total)
+  rep 3: ANE-only 306.5 ms/block | hybrid steady 215.4 ms/block (prologue qkv 56.4, last block post-only 153.2, ANE waited on GPU 60.4 ms total)
+ANE-only: 299.4 ms/block (qkv+memcpy 60.5, attn 104.3, post 134.6)
+hybrid  : 202.6 ms/block steady state -> x32 = 6.48 s/step (ANE-only 9.58)
+block 0 720p (24 chunks, T=3140): qkv 54.5 ms  attn 105.9 ms  post 135.5 ms  = 295.8 ms/block  -> x32 = 9.47 s/step
