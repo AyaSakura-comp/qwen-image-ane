@@ -166,7 +166,7 @@ def build_block_fast(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
     deq = {}
     if quant:
         z = np.load(os.path.join(quant, f"blk{b:02d}.npz"))
-        for nm, parts in (("wkvq", ("wk", "wv", "wq")), ("wo", ("wo",)), ("wgu", ("wg", "wu")), ("wd", ("wd",))):
+        for nm, parts in (("wkvq", ("wk", "wv", "wq")), ("wo", ("wo",)), ("wg", ("wg",)), ("wu", ("wu",)), ("wd", ("wd",))):
             idx = b"".join(z[q + "_idx"].tobytes() for q in parts)
             lut = np.concatenate([z[q + "_lut"] for q in parts])
             shape = (sum(int(z[q + "_shape"][0]) for q in parts), int(z[parts[0] + "_shape"][1]))
@@ -176,14 +176,16 @@ def build_block_fast(g, b, C, bits, group, outdir, keep_deq=False, quant=None):
                                             g.get(p + "attn.to_q.weight")[ROW_PERM]]))
         deq["wk"], deq["wv"], deq["wq"] = kvq[:H], kvq[H:2 * H], kvq[2 * H:]
         deq["wo"] = W.lut("wo", g.get(p + "attn.to_out.0.weight"))
-        gu = W.lut("wgu", g.get(p + "img_mlp.gate_up.weight"))
-        deq["wg"], deq["wu"] = gu[:F], gu[F:]
+        gu = g.get(p + "img_mlp.gate_up.weight")
+        deq["wg"], deq["wu"] = W.lut("wg", gu[:F]), W.lut("wu", gu[F:])
         deq["wd"] = W.lut("wd", g.get(p + "img_mlp.out.weight"))
     nq, nk = norm_weights(g, p)
     W.fp16("nq", nq)
     W.fp16("nk", nk)
     f0 = Fn("p0_qkv", QKV_IN(C), W); qkv_fn_fast(f0, C)
-    f1 = Fn("p1_post", POST_IN(C), W); post_fn_fast(f1, C)
+    # p1_post: separate wg / wu linears are faster than the fused [wg; wu] once rows are split in 64-row pieces
+    # (68 vs 73 ms per 720p block on the M4). post_fn_fast (fused) is kept for reference.
+    f1 = Fn("p1_post", POST_IN(C), W); post_fn(f1, C)
     e = save_program(outdir, f"dit_b{b:02d}", [f0, f1], W,
                      [proc(f0, QKV_IN(C), QKV_OUT(C)), proc(f1, POST_IN(C), POST_OUT(C))])
     return e, (deq if keep_deq and not quant else None)
