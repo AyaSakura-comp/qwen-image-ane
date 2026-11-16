@@ -226,10 +226,10 @@ final class GeneratorModel: ObservableObject {
                 Task { @MainActor in self.note("QIMG_PROBE done; \(self.storageLine())"); if self.exitAfter { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) } } }
             }
         }
-        else if a.contains("--purge") {
-            let dir = modelsDir
+        else if a.contains("--purge") || a.contains("--purge-stale") {
+            let dir = modelsDir, stale = a.contains("--purge-stale")
             JobRunner.thread { [weak self] in
-                let r = ANEPreparer.purgeAll(modelsDir: dir)
+                let r = ANEPreparer.purgeAll(modelsDir: dir, onlyStale: stale)
                 Task { @MainActor in
                     guard let self else { return }
                     self.note("QIMG_PURGED \(r.purged)/\(r.total) programs from aned's cache (\(r.dirs.joined(separator: ", "))); \(self.storageLine())")
