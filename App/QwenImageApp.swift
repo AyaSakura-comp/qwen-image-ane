@@ -239,6 +239,12 @@ final class GeneratorModel: ObservableObject {
             }
         }
         else if a.contains("--diag") || a.contains("--status") { checkCache() }
+        else if a.contains("--auto-edit") {
+            // test: edit Documents/edit_in.png (already at an edit size) with --prompt as the instruction
+            if let img = UIImage(contentsOfFile: docs.appendingPathComponent("edit_in.png").path)?.cgImage {
+                runEdit(cg: img, instruction: prompt) { [weak self] _ in self?.note("auto-edit done") }
+            } else { note("auto-edit: Documents/edit_in.png missing") }
+        }
         else if a.contains("--prepare") { prepare(thenGenerate: a.contains("--auto-generate")) }
         else if a.contains("--auto-generate") { generate() }
         else { checkCache(exitWhenDone: false) }
