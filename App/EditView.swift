@@ -20,8 +20,10 @@ final class EditState: ObservableObject {
     @Published var instruction = ""
     @Published var result: UIImage?
     @Published var showResult = true
+    /// full-screen markup editor ("小畫家") is shown; set when a new photo is loaded
+    @Published var markup = false
 
-    func load(_ img: UIImage) { image = img.normalizedUp(); marks = []; result = nil }
+    func load(_ img: UIImage) { image = img.normalizedUp(); marks = []; result = nil; markup = true }
 
     /// The picture sent to the model: the photo with the user's circles / strokes drawn into it (Qwen-Image-2.1 reads
     /// such annotations as "edit here"), resized to `size`.
@@ -88,19 +90,14 @@ struct EditView: View {
     @ObservedObject var st: EditState
     @State private var pick: PhotosPickerItem?
     @State private var pickRef: PhotosPickerItem?
-    @State private var tool: Mark.Kind = .ellipse
-    @State private var color: Color = .red
-    @State private var width: CGFloat = 0.012
-    @State private var drawing: Mark?
     @State private var showGalleryPicker = false
     @FocusState private var focused: Bool
-    private let colors: [Color] = [.red, .yellow, .cyan, .white]
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    if st.image == nil { sourcePicker } else { canvasCard; toolbar; referencesCard; instructionCard; editButton }
+                    if st.image == nil { sourcePicker } else { previewCard; referencesCard; instructionCard; editButton }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 24)
             }
@@ -119,6 +116,7 @@ struct EditView: View {
             .onChange(of: pick) { _, it in load(it) { st.load($0) } }
             .onChange(of: pickRef) { _, it in load(it) { if st.references.count < 3 { st.references.append($0.normalizedUp()) } } }
             .sheet(isPresented: $showGalleryPicker) { GalleryPickerSheet(store: model.history) { st.load($0) } }
+            .fullScreenCover(isPresented: $st.markup) { MarkupEditor(st: st) }
         }
     }
 
@@ -147,69 +145,31 @@ struct EditView: View {
         .padding(.horizontal, 8)
     }
 
-    // The photo with the annotations; drag to draw (circle tool: drag a box, brush: free stroke).
-    var canvasCard: some View {
-        let img = (st.result != nil && st.showResult) ? st.result! : st.image!
+    /// The photo with its marks (or the result); tap "標記" to reopen the markup editor.
+    var previewCard: some View {
+        let showingResult = st.result != nil && st.showResult
+        let img = showingResult ? st.result! : st.image!
         return VStack(spacing: 8) {
-            GeometryReader { g in
-                let sz = g.size
-                ZStack {
-                    Image(uiImage: img).resizable().scaledToFill().frame(width: sz.width, height: sz.height).clipped()
-                    if !(st.result != nil && st.showResult) {
-                        Canvas { ctx, size in
-                            for m in st.marks + (drawing.map { [$0] } ?? []) {
-                                var p = Path()
-                                let pts = m.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
-                                if m.kind == .stroke, let f = pts.first { p.move(to: f); pts.dropFirst().forEach { p.addLine(to: $0) } }
-                                if m.kind == .ellipse, pts.count == 2 {
-                                    p.addEllipse(in: CGRect(x: min(pts[0].x, pts[1].x), y: min(pts[0].y, pts[1].y),
-                                                            width: abs(pts[1].x - pts[0].x), height: abs(pts[1].y - pts[0].y)))
-                                }
-                                ctx.stroke(p, with: .color(m.color), style: StrokeStyle(lineWidth: max(2, m.width * min(size.width, size.height)), lineCap: .round, lineJoin: .round))
-                            }
-                        }
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                            let p = CGPoint(x: min(max(v.location.x / sz.width, 0), 1), y: min(max(v.location.y / sz.height, 0), 1))
-                            if drawing == nil {
-                                let s = CGPoint(x: v.startLocation.x / sz.width, y: v.startLocation.y / sz.height)
-                                drawing = Mark(kind: tool, points: [s], color: color, width: width)
-                            }
-                            if tool == .stroke { drawing!.points.append(p) } else { drawing!.points = [drawing!.points[0], p] }
-                        }.onEnded { _ in
-                            if let d = drawing, d.points.count > 1 { st.marks.append(d) }
-                            drawing = nil
-                        })
+            ZStack {
+                Image(uiImage: img).resizable().scaledToFit()
+                if !showingResult { MarksOverlay(marks: st.marks, drawing: nil) }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(alignment: .bottomTrailing) {
+                if !showingResult {
+                    Button { st.markup = true } label: {
+                        Label(st.marks.isEmpty ? "標記要改的地方" : "修改標記", systemImage: "pencil.tip.crop.circle")
+                            .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
                     }
+                    .padding(10)
                 }
             }
-            .aspectRatio(img.size.width / max(img.size.height, 1), contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
             if st.result != nil {
                 Picker("", selection: $st.showResult) { Text("編輯前").tag(false); Text("編輯後").tag(true) }.pickerStyle(.segmented)
             }
-        }
-    }
-
-    var toolbar: some View {
-        Card {
-            HStack(spacing: 14) {
-                Picker("", selection: $tool) {
-                    Image(systemName: "circle.dashed").tag(Mark.Kind.ellipse)
-                    Image(systemName: "scribble").tag(Mark.Kind.stroke)
-                }
-                .pickerStyle(.segmented).frame(width: 110)
-                ForEach(colors, id: \.self) { c in
-                    Circle().fill(c).frame(width: 24, height: 24)
-                        .overlay(Circle().stroke(Color.primary.opacity(color == c ? 0.9 : 0.15), lineWidth: color == c ? 3 : 1))
-                        .onTapGesture { color = c }
-                }
-                Spacer()
-                Button { _ = st.marks.popLast() } label: { Image(systemName: "arrow.uturn.backward") }.disabled(st.marks.isEmpty)
-                Button(role: .destructive) { st.marks.removeAll() } label: { Image(systemName: "trash") }.disabled(st.marks.isEmpty)
-            }
-            HStack {
-                Image(systemName: "lineweight").foregroundStyle(.secondary)
-                Slider(value: $width, in: 0.004...0.03)
+            if st.marks.isEmpty && st.result == nil {
+                Text("還沒有標記：也可以不標記，直接用文字說要改什麼").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -293,5 +253,119 @@ struct GalleryPickerSheet: View {
             .navigationTitle("選一張作品").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("取消") { dismiss() } } }
         }
+    }
+}
+
+/// Draws the marks (normalised coordinates) over whatever size it is given.
+struct MarksOverlay: View {
+    let marks: [Mark]
+    let drawing: Mark?
+    var body: some View {
+        Canvas { ctx, size in
+            for m in marks + (drawing.map { [$0] } ?? []) {
+                var p = Path()
+                let pts = m.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+                if m.kind == .stroke, let f = pts.first { p.move(to: f); pts.dropFirst().forEach { p.addLine(to: $0) } }
+                if m.kind == .ellipse, pts.count == 2 {
+                    p.addEllipse(in: CGRect(x: min(pts[0].x, pts[1].x), y: min(pts[0].y, pts[1].y),
+                                            width: abs(pts[1].x - pts[0].x), height: abs(pts[1].y - pts[0].y)))
+                }
+                ctx.stroke(p, with: .color(m.color), style: StrokeStyle(lineWidth: max(2, m.width * min(size.width, size.height)), lineCap: .round, lineJoin: .round))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Full-screen "小畫家": circle or paint over the parts of the photo to change.
+struct MarkupEditor: View {
+    @ObservedObject var st: EditState
+    @Environment(\.dismiss) private var dismiss
+    @State private var tool: Mark.Kind = .ellipse
+    @State private var color: Color = .red
+    @State private var width: CGFloat = 0.012
+    @State private var drawing: Mark?
+    @State private var original: [Mark] = []
+    private let colors: [Color] = [.red, .yellow, .cyan, .white, .black]
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    Button("取消") { st.marks = original; dismiss() }
+                    Spacer()
+                    Text("標記要修改的地方").font(.headline)
+                    Spacer()
+                    Button("完成") { dismiss() }.fontWeight(.semibold)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .foregroundStyle(.white)
+
+                Spacer(minLength: 0)
+                if let img = st.image {
+                    GeometryReader { g in
+                        let fit = fitSize(img.size, in: g.size)
+                        ZStack {
+                            Image(uiImage: img).resizable().frame(width: fit.width, height: fit.height)
+                            MarksOverlay(marks: st.marks, drawing: drawing).frame(width: fit.width, height: fit.height)
+                        }
+                        .frame(width: fit.width, height: fit.height)
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                            let p = CGPoint(x: min(max(v.location.x / fit.width, 0), 1), y: min(max(v.location.y / fit.height, 0), 1))
+                            if drawing == nil {
+                                let s0 = CGPoint(x: v.startLocation.x / fit.width, y: v.startLocation.y / fit.height)
+                                drawing = Mark(kind: tool, points: [s0], color: color, width: width)
+                            }
+                            if tool == .stroke { drawing!.points.append(p) } else { drawing!.points = [drawing!.points[0], p] }
+                        }.onEnded { _ in
+                            if let d = drawing, d.points.count > 1 { st.marks.append(d) }
+                            drawing = nil
+                        })
+                        .position(x: g.size.width / 2, y: g.size.height / 2)
+                    }
+                }
+                Spacer(minLength: 0)
+
+                VStack(spacing: 12) {
+                    Text(tool == .ellipse ? "拖曳畫一個圈，把要改的東西圈起來" : "用畫筆塗出要改的範圍")
+                        .font(.footnote).foregroundStyle(.white.opacity(0.7))
+                    HStack(spacing: 16) {
+                        Picker("", selection: $tool) {
+                            Label("圈選", systemImage: "circle.dashed").tag(Mark.Kind.ellipse)
+                            Label("畫筆", systemImage: "scribble").tag(Mark.Kind.stroke)
+                        }
+                        .pickerStyle(.segmented).frame(width: 150)
+                        Spacer()
+                        Button { _ = st.marks.popLast() } label: { Image(systemName: "arrow.uturn.backward").font(.title3) }
+                            .disabled(st.marks.isEmpty)
+                        Button { st.marks.removeAll() } label: { Image(systemName: "trash").font(.title3) }
+                            .disabled(st.marks.isEmpty)
+                    }
+                    HStack(spacing: 14) {
+                        ForEach(colors, id: \.self) { c in
+                            Circle().fill(c).frame(width: 28, height: 28)
+                                .overlay(Circle().stroke(Color.white.opacity(color == c ? 1 : 0.3), lineWidth: color == c ? 3 : 1))
+                                .onTapGesture { color = c }
+                        }
+                        Spacer()
+                        Image(systemName: "lineweight").foregroundStyle(.white.opacity(0.7))
+                        Slider(value: $width, in: 0.004...0.03).frame(width: 110)
+                    }
+                }
+                .padding(16)
+                .background(.ultraThinMaterial.opacity(0.6))
+                .environment(\.colorScheme, .dark)
+                .tint(.pink)
+            }
+        }
+        .onAppear { original = st.marks }
+        .statusBarHidden()
+    }
+
+    private func fitSize(_ img: CGSize, in box: CGSize) -> CGSize {
+        let s = min(box.width / max(img.width, 1), box.height / max(img.height, 1))
+        return CGSize(width: img.width * s, height: img.height * s)
     }
 }

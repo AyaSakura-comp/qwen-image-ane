@@ -162,6 +162,15 @@ final class GeneratorModel: ObservableObject {
         setenv("QIMG_PROFILE", "1", 1)
         if ProcessInfo.processInfo.arguments.contains("--gallery") { tab = 2 }
         if ProcessInfo.processInfo.arguments.contains("--editor") { tab = 1 }
+        // screenshots / demos: open Documents/edit_in.png in the editor with one sample circle
+        if let demo = ["--edit-demo", "--edit-demo-page"].first(where: ProcessInfo.processInfo.arguments.contains),
+           let img = UIImage(contentsOfFile: docs.appendingPathComponent("edit_in.png").path) {
+            tab = 1
+            editState.load(img)
+            editState.marks = [Mark(kind: .ellipse, points: [CGPoint(x: 0.12, y: 0.83), CGPoint(x: 0.31, y: 0.99)], color: .red, width: 0.008)]
+            editState.instruction = "把圈起來的杯子換成一隻白色小貓"
+            editState.markup = demo == "--edit-demo"
+        }
         // show the latest creation on the create tab
         if image == nil, let it = history.items.first, let img = UIImage(contentsOfFile: history.url(it).path) {
             image = img; lastItem = it
