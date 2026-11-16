@@ -46,6 +46,38 @@ def layer_fn(fn, S, P):
     fn.output("o_h")
 
 
+def layer_fn_chunk(fn, S, P, TC):
+    """Chunked prefill for long prompts (image edits: ~800 tokens with the vision tokens): S rows of a chunk attend to
+    the baked system K/V (P), the K/V of earlier chunks passed in (b_kc / c_vc, TC rows, unused rows masked) and
+    themselves (causal); the chunk's own K/V (after RoPE) are returned for the next chunks. cos/sin carry the
+    interleaved M-RoPE angles of each row, so vision tokens get their 3D positions."""
+    s4q, s4k = [1, S, NQ, HD], [1, S, NKV, HD]
+    h = "a_h"
+    x = fn.rms_norm(h, [1, S, H], weight="n_att", eps=1e-6)
+    q = fn.rms_norm(fn.reshape(fn.linear(x, "wq", [1, S, NQ * HD]), s4q), s4q, weight="n_q")
+    k = fn.rms_norm(fn.reshape(fn.linear(x, "wk", [1, S, NKV * HD]), s4k), s4k, weight="n_k")
+    v = fn.reshape(fn.linear(x, "wv", [1, S, NKV * HD]), s4k)
+    q = fn.transpose(fn.rope_half(q, s4q, "d_cos", "e_sin"), [0, 2, 1, 3], [1, NQ, S, HD])
+    q = fn.reshape(q, [1, NKV, 4 * S, HD])
+    k = fn.transpose(fn.rope_half(k, s4k, "d_cos", "e_sin"), [0, 2, 1, 3], [1, NKV, S, HD], name="o_k")
+    v = fn.transpose(v, [0, 2, 1, 3], [1, NKV, S, HD], name="o_v")
+    T = P + TC + S
+    kk = fn.concat(["pk", "b_kc", k], 2, [1, NKV, T, HD])
+    vv = fn.concat(["pv", "c_vc", v], 2, [1, NKV, T, HD])
+    sc = fn.add(fn.matmul(q, kk, [1, NKV, 4 * S, T], ty_=True), "j_mask", [1, NKV, 4 * S, T])
+    o = fn.matmul(fn.softmax(sc, [1, NKV, 4 * S, T]), vv, [1, NKV, 4 * S, HD])
+    o = fn.reshape(fn.transpose(fn.reshape(o, [1, NQ, S, HD]), [0, 2, 1, 3], s4q), [1, S, H])
+    h1 = fn.add(h, fn.linear(o, "wo", [1, S, H]), [1, S, H])
+    x2 = fn.rms_norm(h1, [1, S, H], weight="n_ffn", eps=1e-6)
+    a = fn.mul(fn.silu(fn.linear(x2, "wg", [1, S, F]), [1, S, F]), fn.linear(x2, "wu", [1, S, F]), [1, S, F])
+    fn.add(h1, fn.linear(a, "wd", [1, S, H]), [1, S, H], name="o_h")
+    for o_ in ("o_h", "o_k", "o_v"):
+        fn.output(o_)
+
+
+CHUNK_TC = int(os.environ.get("QIMG_TE_TC", "1280"))   # max cached rows for chunked prefill (0 = T2I-only programs)
+
+
 def system_prefix_kv(g, ids):
     """Exact (fp32, GGUF weights) per-layer K/V of the fixed system-prompt tokens: list of (k, v) [8, P, 128]."""
     import torch
@@ -100,12 +132,21 @@ def build_layer(g, i, S, bits, group, outdir, prefix_kv, keep_deq=False, quant=N
     outs = [("o_h", [1, S, H])]
     fn = Fn("p0_prefill", ins, W)
     layer_fn(fn, S, P)
+    fns, procs = [fn], [{"name": "p0_prefill", "S": S, "inputs": ins, "outputs": outs}]
+    if CHUNK_TC:
+        SC, TC = 256, CHUNK_TC
+        ins2 = [("a_h", [1, SC, H]), ("b_kc", [1, NKV, TC, HD]), ("c_vc", [1, NKV, TC, HD]), ("d_cos", [1, SC, 1, HD]),
+                ("e_sin", [1, SC, 1, HD]), ("j_mask", [1, 1, 4 * SC, P + TC + SC])]
+        outs2 = [("o_h", [1, SC, H]), ("o_k", [1, NKV, SC, HD]), ("o_v", [1, NKV, SC, HD])]
+        f2 = Fn("p1_chunk", ins2, W)
+        layer_fn_chunk(f2, SC, P, TC)
+        fns.append(f2)
+        procs.append({"name": "p1_chunk", "S": SC, "TC": TC, "inputs": ins2, "outputs": outs2})
     name = f"te_l{i:02d}"
     base = os.path.join(outdir, name)
-    open(base + ".mil", "w").write(program_text([fn]))
+    open(base + ".mil", "w").write(program_text(fns))
     open(base + ".bin", "wb").write(W.blob.finish())
-    entry = {"name": name, "mil": name + ".mil", "bin": name + ".bin",
-             "procs": [{"name": "p0_prefill", "S": S, "inputs": ins, "outputs": outs}], "weight_bytes": W.stats["bytes"]}
+    entry = {"name": name, "mil": name + ".mil", "bin": name + ".bin", "procs": procs, "weight_bytes": W.stats["bytes"]}
     return entry, (deq if keep_deq else None)
 
 

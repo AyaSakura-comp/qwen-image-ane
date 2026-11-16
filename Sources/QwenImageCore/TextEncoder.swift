@@ -207,3 +207,124 @@ public final class TextEncoder {
         return (out, L, Date().timeIntervalSince(t0))
     }
 }
+
+// MARK: - Image editing (Qwen-Image-2.1 edit template, vision tokens, M-RoPE, DeepStack, chunked prefill)
+
+public struct EditTokens {
+    public let ids: [Int32]          // user part (after the 14 baked system tokens)
+    public let visionStart: Int      // index (in ids) of the first <|image_pad|>
+    public let V: Int, gh: Int, gw: Int   // vision tokens = merged grid gh x gw (H/32, W/32)
+    public var rows: Int { ids.count }
+}
+
+extension TextEncoder {
+    /// <|im_start|>user\n<image1><|vision_start|>[V x <|image_pad|>]<|vision_end|>{instruction}<|im_end|>\n<|im_start|>assistant\n
+    public func editTokens(instruction: String, gh: Int, gw: Int) -> EditTokens {
+        let head = tok.encode("<|im_start|>user\n<image1>")
+        let V = gh * gw
+        let tail = tok.encode((instruction.isEmpty ? " " : instruction) + "<|im_end|>\n<|im_start|>assistant\n")
+        let ids = head + [151652] + [Int32](repeating: 151655, count: V) + [151653] + tail
+        return EditTokens(ids: ids, visionStart: head.count + 1, V: V, gh: gh, gw: gw)
+    }
+
+    /// Interleaved M-RoPE tables (rotate-half layout, [n, 128]) for 3D positions (t, h, w): frequency j uses h if
+    /// j%3==1 && j<60, w if j%3==2 && j<60, else t (Qwen3-VL, sections [24, 20, 20]).
+    func mropeTables(_ pos: [(Int, Int, Int)], rows: Int) -> ([Float16], [Float16]) {
+        var c = [Float16](repeating: 0, count: rows * 128), s = c
+        for (i, p) in pos.enumerated() {
+            for j in 0..<64 {
+                let q = (j % 3 == 1 && j < 60) ? p.1 : (j % 3 == 2 && j < 60) ? p.2 : p.0
+                let a = Double(q) * pow(theta, -2.0 * Double(j) / 128.0)
+                c[i * 128 + j] = Float16(cos(a)); c[i * 128 + 64 + j] = c[i * 128 + j]
+                s[i * 128 + j] = Float16(sin(a)); s[i * 128 + 64 + j] = s[i * 128 + j]
+            }
+        }
+        return (c, s)
+    }
+
+    /// Context rows [tokens.rows, 4096] for an edit. vision: [V, 4096] merger output; deepstack: 3 x [V, 4096] added at
+    /// the vision rows after layers 0, 1, 2. Uses the p1_chunk procedure (256 rows per eval, earlier rows' K/V as input).
+    public func encodeEdit(_ t: EditTokens, vision: [Float], deepstack: [[Float]], resident: Bool,
+                           progress: ((Int, Int) -> Void)? = nil) throws -> (ctx: [Float], seconds: Double) {
+        let t0 = Date()
+        let H = 4096, SC = 256, P = prefixIds.count, n = t.rows
+        let nc = (n + SC - 1) / SC
+        // input embeddings, vision rows replaced
+        var h = [Float16](repeating: 0, count: nc * SC * H)
+        var row = [Float](repeating: 0, count: H)
+        for (i, id) in t.ids.enumerated() {
+            if i >= t.visionStart && i < t.visionStart + t.V {
+                let v = i - t.visionStart
+                for k in 0..<H { h[i * H + k] = Float16(vision[v * H + k]) }
+            } else {
+                row.withUnsafeMutableBufferPointer { emb.row(Int(id), into: $0.baseAddress!) }
+                for k in 0..<H { h[i * H + k] = Float16(row[k]) }
+            }
+        }
+        // M-RoPE positions (sequence index counts the 14 system tokens)
+        var pos: [(Int, Int, Int)] = []
+        var p = P
+        for i in 0..<n {
+            if i == t.visionStart {
+                let s0 = p
+                for r in 0..<t.gh { for c in 0..<t.gw { pos.append((s0, s0 + r, s0 + c)) } }
+                p = s0 + max(t.gh, t.gw)
+            }
+            if i >= t.visionStart && i < t.visionStart + t.V { continue }
+            pos.append((p, p, p)); p += 1
+        }
+        let (cosT, sinT) = mropeTables(pos, rows: nc * SC)
+        let names = layerNames
+        guard let e0 = m.programs[names[0]], let pc = e0.procs.first(where: { $0.name == "p1_chunk" }) else {
+            throw QIError.badModel("text encoder has no chunked-prefill procedure (rebuild with QIMG_TE_TC)")
+        }
+        let TC = pc.inputs[1].shape[2], NKV = 8, HD = 128
+        guard (nc - 1) * SC <= TC else { throw QIError.input("prompt too long for the edit text encoder (\(n) tokens)") }
+        let pool = SurfacePool()
+        let stream = ProgramStream(manifest: m, names: names, ahead: resident ? 1 : 2, resident: resident, pool: pool)
+        let T = P + TC + SC
+        var kc = [Float16](repeating: 0, count: NKV * TC * HD), vc = kc
+        var mask = [Float16](repeating: 0, count: 4 * SC * T)
+        for (li, _) in names.enumerated() {
+            if shouldCancel?() == true { throw QIError.input("cancelled") }
+            let pr = try stream.get(li)
+            for c in 0..<nc {
+                // mask: system keys valid; cache rows < c*SC valid; chunk keys causal
+                for r in 0..<(4 * SC) {
+                    let q = r % SC
+                    for k in 0..<TC { mask[r * T + P + k] = k < c * SC ? 0 : NEG_MASK }
+                    for k in 0..<SC { mask[r * T + P + TC + k] = k <= q ? 0 : NEG_MASK }
+                }
+                h.withUnsafeBufferPointer { pr["p1_chunk", "a_h"].write($0.baseAddress! + c * SC * H) }
+                pr["p1_chunk", "b_kc"].write(kc); pr["p1_chunk", "c_vc"].write(vc)
+                cosT.withUnsafeBufferPointer { pr["p1_chunk", "d_cos"].write($0.baseAddress! + c * SC * HD) }
+                sinT.withUnsafeBufferPointer { pr["p1_chunk", "e_sin"].write($0.baseAddress! + c * SC * HD) }
+                pr["p1_chunk", "j_mask"].write(mask)
+                try pr.eval("p1_chunk")
+                h.withUnsafeMutableBufferPointer { pr["p1_chunk", "o_h"].read($0.baseAddress! + c * SC * H) }
+                if c + 1 < nc {
+                    let ok = pr["p1_chunk", "o_k"].readArray(), ov = pr["p1_chunk", "o_v"].readArray()
+                    for hh in 0..<NKV {
+                        for r in 0..<SC {
+                            let dst = (hh * TC + c * SC + r) * HD, src = (hh * SC + r) * HD
+                            for d in 0..<HD { kc[dst + d] = ok[src + d]; vc[dst + d] = ov[src + d] }
+                        }
+                    }
+                }
+            }
+            if li < deepstack.count {   // DeepStack: add vision features after layers 0, 1, 2
+                let ds = deepstack[li]
+                for v in 0..<t.V {
+                    let i = t.visionStart + v
+                    for k in 0..<H { h[i * H + k] = Float16(Float(h[i * H + k]) + ds[v * H + k]) }
+                }
+            }
+            stream.done(li)
+            progress?(li + 1, names.count)
+        }
+        if !resident { stream.releaseAll() }
+        var out = [Float](repeating: 0, count: n * H)
+        for i in 0..<(n * H) { out[i] = Float(h[i]) }
+        return (out, Date().timeIntervalSince(t0))
+    }
+}
