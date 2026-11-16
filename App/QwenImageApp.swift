@@ -57,6 +57,8 @@ final class GeneratorModel: ObservableObject {
     @Published var tab = 0
     @Published var lastItem: HistoryItem?
     lazy var history = HistoryStore(dir: docs.appendingPathComponent("outputs", isDirectory: true))
+    let editState = EditState()
+    @Published var editNote: String?
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     /// Models: read straight from the app bundle when it ships the weights (AppModels/with_weights) — no copy, the
@@ -158,7 +160,8 @@ final class GeneratorModel: ObservableObject {
     func onLaunch() {
         // phase timings (qkv / attention / post / copy) are always recorded: they are kept with every image
         setenv("QIMG_PROFILE", "1", 1)
-        if ProcessInfo.processInfo.arguments.contains("--gallery") { tab = 1 }
+        if ProcessInfo.processInfo.arguments.contains("--gallery") { tab = 2 }
+        if ProcessInfo.processInfo.arguments.contains("--editor") { tab = 1 }
         // show the latest creation on the create tab
         if image == nil, let it = history.items.first, let img = UIImage(contentsOfFile: history.url(it).path) {
             image = img; lastItem = it
@@ -477,6 +480,26 @@ final class GeneratorModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Open an earlier creation in the editor.
+    func openInEditor(_ it: HistoryItem) {
+        if let img = UIImage(contentsOfFile: history.url(it).path) { editState.load(img) }
+        tab = 1
+    }
+
+    /// Edit `image` (photo with the user's annotations drawn in) following `instruction`, optionally with extra
+    /// reference photos. Runs the Qwen-Image-2.1 edit path on the ANE once its engine (VAE encoder, Qwen3-VL vision
+    /// encoder, reference tokens in the DiT) is installed.
+    func edit(image: UIImage, references: [UIImage], instruction: String, done: @escaping (UIImage) -> Void) {
+        guard !running else { return }
+        guard EditEngine.available(modelsDir: modelsDir) else {
+            editNote = "編輯引擎（VAE 編碼器、視覺編碼器）還在移植到 ANE，完成後會自動啟用"
+            note("edit requested (\(Int(image.size.width))x\(Int(image.size.height)), \(references.count) refs): engine not installed yet")
+            return
+        }
+        editNote = nil
+        EditEngine.run(model: self, image: image, references: references, instruction: instruction, done: done)
     }
 
     /// Fill the create tab with an earlier image's prompt, seed and size.

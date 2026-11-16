@@ -8,9 +8,12 @@ struct ContentView: View {
             CreateView()
                 .tabItem { Label("生成", systemImage: "sparkles") }
                 .tag(0)
+            EditView(st: model.editState)
+                .tabItem { Label("編輯", systemImage: "pencil.and.scribble") }
+                .tag(1)
             GalleryView(store: model.history)
                 .tabItem { Label("作品", systemImage: "square.grid.2x2") }
-                .tag(1)
+                .tag(2)
         }
         .tint(.pink)
     }
@@ -331,6 +334,10 @@ struct DetailView: View {
                         Label("用這組描述和 seed 再生成", systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity).padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent).disabled(item.prompt.isEmpty)
+                    Button { model.openInEditor(item); dismiss() } label: {
+                        Label("圈起來修改這張", systemImage: "pencil.and.scribble").frame(maxWidth: .infinity).padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
                     HStack(spacing: 10) {
                         Button { model.saveToPhotos(store.url(item)) } label: {
                             Label("存到相簿", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity)
