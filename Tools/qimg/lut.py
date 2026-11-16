@@ -7,8 +7,12 @@ import numpy as np
 import torch
 
 
-def kmeans_lut(w, bits=4, group=8, iters=40, chunk=256):
-    """w: float array [N, K]. Returns (packed uint8 indices, fp16 lut [N/G, E], dequantised float32 [N, K])."""
+def kmeans_lut(w, bits=4, group=8, iters=40, chunk=256, init="quantile"):
+    """w: float array [N, K]. Returns (packed uint8 indices, fp16 lut [N/G, E], dequantised float32 [N, K]).
+    init="quantile" puts the initial centroids at equal-count quantiles (density ~ p), which Lloyd iterations barely
+    move away from in 1-D: the tails stay under-covered (8-bit, Gaussian: 1.5% rel. error vs 0.8% for a plain uniform
+    quantiser). init="cuberoot" starts from the MSE-optimal companding density ~ p^(1/3) (Panter-Dite), estimated
+    from the sorted samples: 8-bit Gaussian 0.75%, real Qwen3-VL vision weights 2-5x lower error than "quantile"."""
     N, K = w.shape
     assert N % group == 0, (N, group)
     E = 1 << bits
@@ -24,7 +28,17 @@ def kmeans_lut(w, bits=4, group=8, iters=40, chunk=256):
         pre = torch.cat([torch.zeros(B, 1, dtype=torch.float64), xs.double().cumsum(1)], 1)
         q = (torch.arange(E, dtype=torch.float64) * 2 + 1) / (2 * E)
         pos = (q * n).long().clamp(max=n - 1)
-        c = xs[:, pos].clone()  # quantile init [B, E]
+        if init == "cuberoot":
+            w8 = 8
+            ii = torch.arange(n)
+            gap = (xs[:, (ii + w8).clamp(max=n - 1)] - xs[:, (ii - w8).clamp(min=0)]).double().clamp(min=1e-30)
+            dF = gap.pow(2.0 / 3.0)   # p^(1/3) dx with p ~ 1 / (n * local gap)
+            F = dF.cumsum(1)
+            F = F / F[:, -1:]
+            pos = torch.searchsorted(F.contiguous(), q[None].expand(B, E).contiguous()).clamp(max=n - 1)
+            c = xs.gather(1, pos)
+        else:
+            c = xs[:, pos].clone()  # quantile init [B, E]
         for _ in range(iters):
             bnd = 0.5 * (c[:, 1:] + c[:, :-1])  # [B, E-1]
             hi = torch.searchsorted(xs, bnd.contiguous())  # number of values < boundary

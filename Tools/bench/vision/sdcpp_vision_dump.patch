@@ -1,0 +1,37 @@
+--- a/src/conditioning/conditioner.hpp	2026-11-15 20:07:57
++++ b/src/conditioning/conditioner.hpp	2026-11-16 23:00:31
+@@ -2,6 +2,8 @@
+ #define __SD_CONDITIONING_CONDITIONER_HPP__
+ 
+ #include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
+ #include <cmath>
+ #include <iomanip>
+ #include <iterator>
+@@ -2866,6 +2868,25 @@
+                     if (outputs.empty()) {
+                         return {};
+                     }
++                    if (const char* dump_dir = std::getenv("SD_DUMP_VISION")) {  // vision-enc debug dump
++                        auto dump = [&](const std::string& name, const sd::Tensor<float>& t) {
++                            std::string path = std::string(dump_dir) + "/" + name + ".bin";
++                            FILE* f = fopen(path.c_str(), "wb");
++                            int32_t nd = static_cast<int32_t>(t.shape().size());
++                            fwrite(&nd, 4, 1, f);
++                            for (auto d : t.shape()) { int64_t dd = d; fwrite(&dd, 8, 1, f); }
++                            fwrite(t.data(), sizeof(float), static_cast<size_t>(t.numel()), f);
++                            fclose(f);
++                            LOG_INFO("dumped %s", path.c_str());
++                        };
++                        dump("img" + std::to_string(i) + "_rgb", rgb);
++                        for (size_t o = 0; o < outputs.size(); ++o) {
++                            dump("img" + std::to_string(i) + "_out" + std::to_string(o), outputs[o]);
++                        }
++                        if (std::getenv("SD_DUMP_VISION_EXIT")) {
++                            exit(0);
++                        }
++                    }
+                     prompt += (i == 0 ? "" : " ") + std::string("<image") + std::to_string(i + 1) + "><|vision_start|>";
+                     size_t marker_start = prompt.size();
+                     prompt += "<|image_pad|><|vision_end|>";

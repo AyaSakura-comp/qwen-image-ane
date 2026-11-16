@@ -23,13 +23,15 @@ public final class ANEPreparer {
         let cfgData = try Data(contentsOf: modelsDir.appendingPathComponent("qimage.json"))
         let cfg = (try JSONSerialization.jsonObject(with: cfgData) as? [String: Any]) ?? [:]
         var items: [Item] = []
-        for (key, def) in [("te", "te_lut8"), ("dit", "dit_lut8"), ("vae", "vae_lut8")] {
+        // vision: Qwen3-VL vision encoder for editing (optional pack; its attention is compiled at run time per size)
+        for (key, def) in [("te", "te_lut8"), ("dit", "dit_lut8"), ("vae", "vae_lut8"), ("vision", "vision")] {
             let dir = modelsDir.appendingPathComponent(cfg[key] as? String ?? def)
             guard let m = try? StageManifest(dir: dir) else { continue }   // stage not pushed yet
             for name in m.programs.keys.sorted() {
                 // what the engine actually loads: TE layers; DiT blocks, io, text attention; VAE tile programs
                 if key == "dit", name.hasPrefix("attn_"), name != (m.dict("attn")[String(m.int("lp") ?? 256)] as? String) { continue }
                 if key == "vae", !name.hasPrefix("vae512_") { continue }
+                if key == "vision", !name.hasPrefix("vis_") { continue }
                 items.append(Item(stage: key, dir: dir, entry: m.programs[name]!))
             }
         }
