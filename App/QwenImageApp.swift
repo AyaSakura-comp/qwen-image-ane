@@ -502,6 +502,56 @@ final class GeneratorModel: ObservableObject {
         EditEngine.run(model: self, image: image, references: references, instruction: instruction, done: done)
     }
 
+    /// Runs an edit as a background-capable job; the result also goes to the gallery.
+    func runEdit(cg: CGImage, instruction: String, done: @escaping (UIImage) -> Void) {
+        guard !running else { return }
+        begin("Editing")
+        let models = modelsDir, runtime = runtimeDir, docsDir = docs, seed = self.seed
+        let w = cg.width, h = cg.height
+        note("edit \(w)x\(h): \(instruction)")
+        JobRunner.shared.start(title: "Editing image", subtitle: "\(w)×\(h) on the Neural Engine",
+                               onMode: { bg in Task { @MainActor in self.background = bg } }) { [weak self] job in
+            Task { @MainActor in self?.currentJob = job }
+            var opts = QwenImagePipeline.Options()
+            opts.width = w; opts.height = h; opts.seed = seed
+            opts.resident = false; opts.prefetch = 2
+            opts.shouldCancel = { job.cancelled }
+            opts.waitToRetry = { _ in job.waitForForeground() }
+            do {
+                let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
+                var last = ""
+                let r = try pipe.edit(image: cg, instruction: instruction, options: opts) { s, f in
+                    job.report(title: "Editing image", stage: s, fraction: f)
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.stage = s; self.fraction = f
+                        if s != last { last = s; self.note(String(format: "[%5.1f%%] %@ (t=%.0fs)", f * 100, s, Date().timeIntervalSince(self.started))) }
+                    }
+                }
+                let out = makeImage(r.rgba, width: r.width, height: r.height)
+                let outDir = docsDir.appendingPathComponent("outputs", isDirectory: true)
+                try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
+                if let out { try? writePNG(out, to: file) }
+                let item = HistoryItem(file: file.lastPathComponent, prompt: "✏️ " + instruction, enhancedPrompt: nil,
+                                       width: r.width, height: r.height, seed: seed, seconds: r.timings["total"], date: Date(),
+                                       timings: r.timings, thermalStart: nil)
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let out { done(UIImage(cgImage: out)); self.history.add(item) }
+                    self.note(String(format: "QIMG_EDIT done %dx%d in %.1fs", r.width, r.height, r.timings["total"] ?? 0))
+                    self.end(job, success: true)
+                }
+            } catch {
+                Task { @MainActor in
+                    self?.note("ERROR edit: \(error.localizedDescription)")
+                    self?.editNote = error.localizedDescription
+                    if let s = self { s.end(job, success: false) }
+                }
+            }
+        }
+    }
+
     /// Fill the create tab with an earlier image's prompt, seed and size.
     func reuse(_ it: HistoryItem) {
         if !it.prompt.isEmpty { prompt = it.prompt }

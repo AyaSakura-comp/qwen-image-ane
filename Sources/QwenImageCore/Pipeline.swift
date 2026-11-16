@@ -122,4 +122,71 @@ public final class QwenImagePipeline {
         try writePNG(makeImage(img, width: width, height: height)!, to: out)
         return lat
     }
+
+    /// Image editing (Qwen-Image-2.1-Turbo): `image` is the picture to edit with the user's annotations (circles,
+    /// strokes) drawn in, already at the output size (width x height, multiples of 32 that the VAE encoder pack has).
+    /// Vision encoder -> text encoder (vision rows, M-RoPE, DeepStack) -> VAE encoder -> DiT edit -> VAE decoder.
+    public func edit(image: CGImage, instruction: String, options o: Options,
+                     progress progressIn: ((String, Double) -> Void)? = nil) throws -> Result {
+        guard o.width % 32 == 0, o.height % 32 == 0 else { throw QIError.input("edit size must be a multiple of 32") }
+        let cfgData = try Data(contentsOf: root.appendingPathComponent("qimage.json"))
+        let cfg = (try JSONSerialization.jsonObject(with: cfgData) as? [String: Any]) ?? [:]
+        func dir(_ k: String, _ d: String) -> URL { root.appendingPathComponent(cfg[k] as? String ?? d) }
+        var maxF = 0.0
+        let progress: (String, Double) -> Void = { s, f in maxF = max(maxF, f); progressIn?(s, maxF) }
+        var t: [String: Double] = [:]
+        let T0 = Date(), compiles0 = aneCompileCount
+        func cancelled() throws { if o.shouldCancel?() == true { throw QIError.input("cancelled") } }
+        // 1. vision encoder (Qwen3-VL ViT) -> image embeddings + DeepStack
+        progress("Reading the image", 0.01)
+        var tv = Date()
+        let vision = try VisionEncoder(dir: dir("vision", "vision"), runtimeDir: runtimeDir.appendingPathComponent("vision"),
+                                       resident: o.resident)
+        vision.shouldCancel = o.shouldCancel
+        let vo = try vision.encode(image: image, width: o.width, height: o.height)
+        t["vision"] = Date().timeIntervalSince(tv)
+        try cancelled()
+        // 2. text encoder with the image tokens
+        progress("Text encoder", 0.04)
+        let te = try TextEncoder(dir: dir("te_edit", "te_lut4e"))
+        te.shouldCancel = o.shouldCancel
+        let toks = te.editTokens(instruction: instruction, gh: vo.gridH / 2, gw: vo.gridW / 2)
+        guard toks.V == vo.tokens else { throw QIError.badModel("vision tokens \(vo.tokens) != grid \(toks.V)") }
+        let (ctx, tes) = try te.encodeEdit(toks, vision: vo.embeds, deepstack: vo.deepstack, resident: o.resident) { i, n in
+            progress("Text encoder \(i)/\(n)", 0.04 + 0.08 * Double(i) / Double(n))
+        }
+        t["text_encoder"] = tes
+        try cancelled()
+        // 3. VAE encoder -> reference latents
+        progress("Encoding the reference", 0.12)
+        tv = Date()
+        let venc = try VAEEncoder(dir: dir("vae_enc", "vae_enc"))
+        let ref = try venc.encode(cgImage: image, width: o.width, height: o.height)
+        t["vae_encode"] = Date().timeIntervalSince(tv)
+        try cancelled()
+        // 4. DiT: reference prefix once, then 8 steps
+        let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,
+                                runtimeDir: runtimeDir.appendingPathComponent("dit"), gpuAttention: false)
+        dit.shouldCancel = o.shouldCancel
+        dit.waitToRetry = o.waitToRetry
+        let lat = try dit.runEdit(ctx: ctx, rows: toks.rows, visionStart: toks.visionStart, V: toks.V, ref: ref,
+                                  hr: o.height / 16, wr: o.width / 16, width: o.width, height: o.height, seed: o.seed) { s, f in
+            progress(s, 0.14 + 0.80 * f)
+        }
+        t["dit_prefix"] = dit.timings.text
+        t["denoise"] = dit.timings.denoise
+        for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
+        for (k, v) in dit.timings.phase { t["phase_" + k] = v }
+        dit.release()
+        // 5. decode
+        progress("VAE decoder", 0.94)
+        tv = Date()
+        let vae = try VAEDecoder(dir: vaeDir)
+        let img = try vae.decode(lat: lat, width: o.width, height: o.height) { f in progress("VAE decoder", 0.94 + 0.06 * f) }
+        t["vae"] = Date().timeIntervalSince(tv)
+        t["total"] = Date().timeIntervalSince(T0)
+        t["ane_compiles"] = Double(aneCompileCount - compiles0)
+        progress("Done", 1)
+        return Result(rgba: img, latents: lat, width: o.width, height: o.height, timings: t, promptTokens: toks.rows)
+    }
 }

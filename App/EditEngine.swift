@@ -1,16 +1,22 @@
 import UIKit
+import QwenImageCore
 
-/// Glue between the editor UI and the edit pipeline. The pipeline needs three extra ANE stages next to the
-/// text-to-image ones: VAE encoder (reference latents), Qwen3-VL vision encoder (image tokens for the text encoder)
-/// and the DiT with reference tokens. Until their programs are in the model pack, `available` is false.
+/// Glue between the editor UI and the edit pipeline (QwenImagePipeline.edit: vision encoder, text encoder with image
+/// tokens, VAE encoder, DiT reference prefix, VAE decoder — all on the ANE).
 enum EditEngine {
     static func available(modelsDir: URL) -> Bool {
+        guard let d = try? Data(contentsOf: modelsDir.appendingPathComponent("qimage.json")),
+              let cfg = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
         let fm = FileManager.default
-        return ["vae_enc", "vision"].allSatisfy { fm.fileExists(atPath: modelsDir.appendingPathComponent($0).appendingPathComponent("manifest.json").path) }
+        return ["vision", "te_edit", "vae_enc"].allSatisfy { k in
+            guard let sub = cfg[k] as? String else { return false }
+            return fm.fileExists(atPath: modelsDir.appendingPathComponent(sub).appendingPathComponent("manifest.json").path)
+        }
     }
 
     @MainActor
     static func run(model: GeneratorModel, image: UIImage, references: [UIImage], instruction: String, done: @escaping (UIImage) -> Void) {
-        model.editNote = "編輯引擎尚未接上"
+        guard let cg = image.cgImage else { return }
+        model.runEdit(cg: cg, instruction: instruction, done: done)
     }
 }

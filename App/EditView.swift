@@ -49,14 +49,28 @@ final class EditState: ObservableObject {
         }
     }
 
-    /// Edit size: about one megapixel, sides multiples of 32, keeping the photo's aspect ratio.
+    /// Edit sizes (the VAE-encoder pack has exactly these): the one closest to the photo's aspect ratio.
+    static let sizes: [CGSize] = [CGSize(width: 1088, height: 736), CGSize(width: 736, height: 1088), CGSize(width: 1024, height: 1024),
+                                  CGSize(width: 1024, height: 768), CGSize(width: 768, height: 1024)]
     var targetSize: CGSize {
         guard let image else { return CGSize(width: 1024, height: 1024) }
         let ar = image.size.width / max(image.size.height, 1)
-        let area = 1088.0 * 720.0
-        var w = (area * ar).squareRoot(), h = w / ar
-        w = (w / 32).rounded() * 32; h = (h / 32).rounded() * 32
-        return CGSize(width: max(256, min(1632, w)), height: max(256, min(1632, h)))
+        return EditState.sizes.min { abs(log($0.width / $0.height / ar)) < abs(log($1.width / $1.height / ar)) }!
+    }
+
+    /// The annotated photo centre-cropped to the target aspect ratio and resized to the target size.
+    func annotatedCropped() -> UIImage? {
+        guard let image else { return nil }
+        let full = annotated(size: image.size) ?? image
+        let ts = targetSize, ar = ts.width / ts.height
+        var crop = CGRect(origin: .zero, size: image.size)
+        if image.size.width / image.size.height > ar { crop.size.width = image.size.height * ar; crop.origin.x = (image.size.width - crop.width) / 2 }
+        else { crop.size.height = image.size.width / ar; crop.origin.y = (image.size.height - crop.height) / 2 }
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1
+        return UIGraphicsImageRenderer(size: ts, format: f).image { _ in
+            full.draw(in: CGRect(x: -crop.minX * ts.width / crop.width, y: -crop.minY * ts.height / crop.height,
+                                 width: image.size.width * ts.width / crop.width, height: image.size.height * ts.height / crop.height))
+        }
     }
 }
 
@@ -241,7 +255,7 @@ struct EditView: View {
         VStack(spacing: 8) {
             Button {
                 focused = false
-                guard let ann = st.annotated(size: st.targetSize) else { return }
+                guard let ann = st.annotatedCropped() else { return }
                 model.edit(image: ann, references: st.references, instruction: st.instruction) { st.result = $0; st.showResult = true }
             } label: {
                 Label(model.running ? model.stage : "開始編輯", systemImage: "wand.and.stars")
