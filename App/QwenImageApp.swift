@@ -424,6 +424,7 @@ final class GeneratorModel: ObservableObject {
             self?.gemmaTimings.set([:])
             if let gemma {
                 prompt = self?.enhancePrompt(rawPrompt, gemma: gemma, job: job) { stage, text in
+                    job.report(title: "Generating image", stage: "Enhancing prompt", fraction: text.isEmpty ? 0.002 : min(0.01, 0.002 + Double(text.count) / 60000))
                     Task { @MainActor in
                         guard let self else { return }
                         if !text.isEmpty { self.enhancedPrompt = text }

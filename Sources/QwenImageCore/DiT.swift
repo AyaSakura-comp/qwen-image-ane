@@ -309,7 +309,7 @@ public final class DiTRunner {
             }
             txtKV.append((k, v))
             blocks.done(b)
-            progress?("text prefix", Double(b + 1) / Double(nb))
+            progress?("text prefix", 0.03 * Double(b + 1) / Double(nb))   // the prefix is ~3% of the DiT work
         }
         timings.text = Date().timeIntervalSince(t1)
         // ---- 8 Euler steps over the fixed Turbo schedule
@@ -329,7 +329,7 @@ public final class DiTRunner {
             let tsStart = Date()
             var latp = [Float16](repeating: 0, count: Sp * 64)
             for j in 0..<(S * 64) { latp[j] = Float16(lat[j]) }
-            let prog: (Int) -> Void = { (b: Int) in _ = progress?("step \(i + 1)/\(nsteps)", (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps)) }
+            let prog: (Int) -> Void = { (b: Int) in _ = progress?("step \(i + 1)/\(nsteps)", 0.03 + 0.97 * (Double(i) + Double(b + 1) / Double(nb)) / Double(nsteps)) }
             var v: [Float16]? = nil
             if #available(macOS 15.0, iOS 18.0, *), let hb = hybrid as? HybridBuffers, gpuAllowed?() ?? true {
                 do {
