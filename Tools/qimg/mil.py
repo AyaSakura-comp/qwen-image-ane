@@ -76,13 +76,14 @@ class Weights:
         self.stats["params"] += N * K
         self.stats["bytes"] += len(packed) + pal.size * 2
 
-    def lut(self, name, w, bits=None, group=None, conv_k=None):
-        """w [N, K] (or [N, K*kh*kw] reshaped from conv [N, K, kh, kw] when conv_k=(K, kh, kw))."""
+    def lut(self, name, w, bits=None, group=None, conv_k=None, init="quantile"):
+        """w [N, K] (or [N, K*kh*kw] reshaped from conv [N, K, kh, kw] when conv_k=(K, kh, kw)).
+        init: k-means initialisation (lut.kmeans_lut); "cuberoot" is 3-8x more accurate at 8 bits."""
         bits = bits or self.bits
         group = group or self.group
         N = w.shape[0]
         w2 = w.reshape(N, -1)
-        packed, lut, deq = kmeans_lut(w2, bits, group)
+        packed, lut, deq = kmeans_lut(w2, bits, group, init=init)
         E = 1 << bits
         offI = self.blob.append(packed, DT_CODE[f"uint{bits}"])
         offL = self.blob.append(lut.tobytes(), 1)

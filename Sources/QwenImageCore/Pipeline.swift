@@ -148,7 +148,7 @@ public final class QwenImagePipeline {
         try cancelled()
         // 2. text encoder with the image tokens
         progress("Text encoder", 0.04)
-        let te = try TextEncoder(dir: dir("te_edit", "te_lut4e"))
+        let te = try TextEncoder(dir: dir("te_edit", cfg["te"] as? String ?? "te_lut4e"))
         te.shouldCancel = o.shouldCancel
         let toks = te.editTokens(instruction: instruction, gh: vo.gridH / 2, gw: vo.gridW / 2)
         guard toks.V == vo.tokens else { throw QIError.badModel("vision tokens \(vo.tokens) != grid \(toks.V)") }

@@ -3,9 +3,11 @@
 //   qimg --models <dir> --tokens "prompt"        (print token ids, for checking against the Python tokenizer)
 //   qimg --models <dir> --encode in.png [--size 1088x720] [--out recon.png]
 //        (VAE encoder on the ANE, timed; then decodes the latents again and prints the round-trip PSNR)
+//   qimg --vision <pack> --image img.png [--size WxH] [--dump out.f32] [--repeat n]   (Qwen3-VL vision encoder only)
 import Foundation
 import ImageIO
 import QwenImageCore
+import CoreGraphics
 import GemmaPrompt
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -29,6 +31,8 @@ let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly =
 let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
 let enhanceOnly = flag("--enhance-only"), enhance = flag("--enhance") || enhanceOnly
 let editTest = opt("--edit-test")
+let visionPack = opt("--vision"), visionImage = opt("--image"), visionSize = opt("--size"), visionDump = opt("--dump")
+let visionRepeat = Int(opt("--repeat") ?? "1")!, visionStream = flag("--stream")
 var prompt = args.joined(separator: " ")
 do {
     if tokensOnly {
@@ -69,8 +73,8 @@ do {
         // Precompute each program's ANE cache identity on the Mac (stored in the manifests as "ane_hashes"), so
         // the device can load compiled programs without weight files and without hashing gigabytes.
         let cfg = (try JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
-        for key in ["te", "dit", "vae", "vae_enc"] {
-            let dir = models.appendingPathComponent(cfg[key] as? String ?? (key == "vae_enc" ? "vae_enc" : ""))
+        for key in ["te", "dit", "vae", "vae_enc", "vision", "te_edit"] {
+            let dir = models.appendingPathComponent(cfg[key] as? String ?? (["vae_enc", "vision"].contains(key) ? key : ""))
             let murl = dir.appendingPathComponent("manifest.json")
             guard FileManager.default.fileExists(atPath: murl.path) else { continue }
             var man = (try JSONSerialization.jsonObject(with: Data(contentsOf: murl)) as? [String: Any]) ?? [:]
@@ -87,6 +91,33 @@ do {
             man["programs"] = progs
             try JSONSerialization.data(withJSONObject: man, options: [.prettyPrinted, .sortedKeys]).write(to: murl)
             print("\(key): hashed \(n) programs")
+        }
+        exit(0)
+    }
+    if let vpack = visionPack {
+        // qimg --vision <pack> --image img.png [--size WxH] [--dump out.f32] [--repeat n] [--stream]: Qwen3-VL vision encoder only
+        guard let ip = visionImage, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: ip) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw QIError.input("--vision needs --image <file>") }
+        let (w, h) = visionSize.map { s -> (Int, Int) in let p = s.split(separator: "x").map { Int($0)! }; return (p[0], p[1]) }
+            ?? VisionEncoder.smartResize(width: img.width, height: img.height)
+        let t0 = Date()
+        let enc = try VisionEncoder(dir: URL(fileURLWithPath: vpack),
+                                    runtimeDir: FileManager.default.temporaryDirectory.appendingPathComponent("qimg-vision"),
+                                    resident: !visionStream)
+        print(String(format: "vision: loaded in %.1fs", Date().timeIntervalSince(t0)))
+        let rgb = VisionEncoder.rgb(img, width: w, height: h)
+        var r: VisionEncoder.Output? = nil
+        for k in 0..<visionRepeat {
+            r = try enc.encode(rgb: rgb, width: w, height: h)
+            print("run \(k): \(w)x\(h) -> \(r!.tokens) tokens; " + r!.timings.sorted { $0.key < $1.key }
+                .map { String(format: "%@ %.0f ms", $0.key, $0.value * 1000) }.joined(separator: ", "))
+        }
+        if let d = visionDump, let r {
+            var all = r.embeds; r.deepstack.forEach { all += $0 }
+            var rgbOut = rgb
+            try Data(bytes: &all, count: all.count * 4).write(to: URL(fileURLWithPath: d))
+            try Data(bytes: &rgbOut, count: rgbOut.count * 4).write(to: URL(fileURLWithPath: d + ".rgb"))
+            print("wrote \(d) ([4, \(r.tokens), 4096] float32: embeds + 3 deepstack) and \(d).rgb")
         }
         exit(0)
     }
