@@ -31,6 +31,7 @@ let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly =
 let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
 let enhanceOnly = flag("--enhance-only"), enhance = flag("--enhance") || enhanceOnly
 let editTest = opt("--edit-test")
+let editImage = opt("--edit")   // qimg --models <pack> --edit in.png --width W --height H "instruction"
 let visionPack = opt("--vision"), visionImage = opt("--image"), visionSize = opt("--size"), visionDump = opt("--dump")
 let visionRepeat = Int(opt("--repeat") ?? "1")!, visionStream = flag("--stream")
 var prompt = args.joined(separator: " ")
@@ -131,6 +132,24 @@ do {
             print("prepared \(r.total): compiled \(r.compiled), cached \(r.cached), failed \(r.failed) in \(String(format: "%.0f", r.seconds))s")
             r.errors.forEach { print("  \($0)") }
         }
+        exit(0)
+    }
+    if let path = editImage {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw QIError.input("cannot read \(path)") }
+        // resize to the edit size (the caller picks a size the VAE-encoder pack has)
+        let ctxR = CGContext(data: nil, width: o.width, height: o.height, bitsPerComponent: 8, bytesPerRow: 0,
+                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctxR.interpolationQuality = .high
+        ctxR.draw(img, in: CGRect(x: 0, y: 0, width: o.width, height: o.height))
+        let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: FileManager.default.temporaryDirectory.appendingPathComponent("qimg-runtime"))
+        var last = ""
+        let r = try pipe.edit(image: ctxR.makeImage()!, instruction: prompt, options: o) { s, f in
+            if s != last { FileHandle.standardError.write("[\(String(format: "%5.1f", f * 100))%] \(s)\n".data(using: .utf8)!); last = s }
+        }
+        try writePNG(makeImage(r.rgba, width: r.width, height: r.height)!, to: URL(fileURLWithPath: out))
+        for (k, v) in r.timings.sorted(by: { $0.key < $1.key }) { print(String(format: "%-14@ %8.2f s", k as NSString, v)) }
+        print(out)
         exit(0)
     }
     if let dir = editTest {
