@@ -18,15 +18,17 @@ struct QwenImageApp: App {
 
 struct SizePreset: Hashable, Identifiable {
     let name: String, width: Int, height: Int
-    var id: String { name }
+    var note: String = ""
+    var id: String { "\(width)x\(height)" }
+    var detail: String { "\(width)×\(height)" + (note.isEmpty ? "" : " · \(note)") }
     static let all: [SizePreset] = [
-        SizePreset(name: "720p 3:2 (1088×720) ~1.5 min", width: 1088, height: 720),
-        SizePreset(name: "1080p 3:2 (1632×1088) ~6 min", width: 1632, height: 1088),
-        SizePreset(name: "720p 16:9 (1280×720)", width: 1280, height: 720),
-        SizePreset(name: "2:3 portrait (1088×1632)", width: 1088, height: 1632),
-        SizePreset(name: "3:2 small (768×512)", width: 768, height: 512),
-        SizePreset(name: "1:1 (1024×1024)", width: 1024, height: 1024),
-        SizePreset(name: "1:1 (512×512)", width: 512, height: 512),
+        SizePreset(name: "720p 橫", width: 1088, height: 720, note: "~1.5 分"),
+        SizePreset(name: "720p 直", width: 720, height: 1088, note: "~1.5 分"),
+        SizePreset(name: "720p 16:9", width: 1280, height: 720, note: "~2 分"),
+        SizePreset(name: "方形", width: 1024, height: 1024, note: "~2 分"),
+        SizePreset(name: "1080p 橫", width: 1632, height: 1088, note: "~6 分"),
+        SizePreset(name: "1080p 直", width: 1088, height: 1632, note: "~6 分"),
+        SizePreset(name: "小 3:2", width: 768, height: 512, note: "~40 秒"),
     ]
 }
 
@@ -51,6 +53,10 @@ final class GeneratorModel: ObservableObject {
     @Published var savedURL: URL?
     @Published var cacheLine = "ANE programs: not checked"
     @Published var prepared = false
+    /// 0 = create, 1 = gallery
+    @Published var tab = 0
+    @Published var lastItem: HistoryItem?
+    lazy var history = HistoryStore(dir: docs.appendingPathComponent("outputs", isDirectory: true))
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     /// Models: read straight from the app bundle when it ships the weights (AppModels/with_weights) — no copy, the
@@ -151,6 +157,12 @@ final class GeneratorModel: ObservableObject {
 
     func onLaunch() {
         if ProcessInfo.processInfo.arguments.contains("--profile") { setenv("QIMG_PROFILE", "1", 1) }
+        if ProcessInfo.processInfo.arguments.contains("--gallery") { tab = 1 }
+        // show the latest creation on the create tab
+        if image == nil, let it = history.items.first, let img = UIImage(contentsOfFile: history.url(it).path) {
+            image = img; lastItem = it
+            if let p = SizePreset.all.first(where: { $0.width == it.width && $0.height == it.height }) { size = p }
+        }
         diskReport(clean: !ProcessInfo.processInfo.arguments.contains("--keep-tmp"))
         try? FileManager.default.createDirectory(at: docsModels, withIntermediateDirectories: true)
         installBundledModels()
@@ -410,11 +422,15 @@ final class GeneratorModel: ObservableObject {
                 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
                 let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
                 if let cg { try? writePNG(cg, to: file) }
+                let item = HistoryItem(file: file.lastPathComponent, prompt: rawPrompt,
+                                       enhancedPrompt: prompt == rawPrompt ? nil : prompt,
+                                       width: r.width, height: r.height, seed: seed, seconds: r.timings["total"], date: Date())
                 let t = r.timings.sorted { $0.key < $1.key }.map { String(format: "%@ %.1fs", $0.key, $0.value) }.joined(separator: ", ")
                 Task { @MainActor in
                     guard let self else { return }
                     if let cg { self.image = UIImage(cgImage: cg) }
                     self.savedURL = file
+                    if cg != nil { self.history.add(item); self.lastItem = item }
                     self.note("QIMG_STATUS done \(r.width)x\(r.height) in \(String(format: "%.1f", r.timings["total"] ?? 0))s (\(r.promptTokens) tokens): \(t)")
                     self.end(job, success: true)
                 }
@@ -431,8 +447,17 @@ final class GeneratorModel: ObservableObject {
         }
     }
 
-    func saveToPhotos() {
-        guard let file = savedURL else { return }
+    /// Fill the create tab with an earlier image's prompt, seed and size.
+    func reuse(_ it: HistoryItem) {
+        if !it.prompt.isEmpty { prompt = it.prompt }
+        seed = it.seed
+        if let p = SizePreset.all.first(where: { $0.width == it.width && $0.height == it.height }) { size = p }
+        else if it.width > 0 { size = SizePreset(name: "\(it.width)×\(it.height)", width: it.width, height: it.height) }
+        tab = 0
+    }
+
+    func saveToPhotos(_ url: URL? = nil) {
+        guard let file = url ?? savedURL else { return }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else { return }
             PHPhotoLibrary.shared().performChanges({
