@@ -275,6 +275,88 @@ class VAEDecoder:
         return x.clamp(-1, 1)
 
 
+class VAEEncoder:
+    """Qwen-Image-2.1 VAE encoder (Wan-2.2-style, image specialisation: the checkpoint already stores 2-D kernels).
+
+    Single frame == chunk 0 of the causal-3D encoder: causal convs see 2 zero frames before the frame (the 2-D kernels
+    are that last time slice), downsample3d's time_conv is skipped on the first chunk (it only caches), and AvgDown3D
+    with factor_t=2 pads ONE zero frame in front, so half of each averaging group is zero (exactly reproduced below).
+    Input [1, 4, H, W] RGBA in [-1, 1] (alpha = +1 for RGB images), H, W multiples of 16.
+    Output: posterior mean mu [1, 64, H/16, W/16] (un-normalised; DiT latents = (mu - latents_mean) / latents_std).
+    """
+    DIMS = [96, 96, 192, 384, 768, 768]
+    TDOWN = [False, True, True, True, False]
+
+    def __init__(self):
+        from safetensors.torch import load_file
+        sd = load_file(VAE_ST)
+        self.w = {k: v.float() for k, v in sd.items() if k.startswith("encoder.") or k.startswith("quant_conv")}
+        self.stats = {}
+
+    rmsn = VAEDecoder.rmsn
+    conv = VAEDecoder.conv
+    res = VAEDecoder.res
+    attn = VAEDecoder.attn
+
+    @staticmethod
+    def avg_down(x, cin, cout, ft, fs):
+        """AvgDown3D on a single frame (T=1): zero frame prepended when ft=2."""
+        B, C, H, W = x.shape
+        x = x.view(B, C, 1, H, W)
+        if ft == 2:
+            x = torch.cat([torch.zeros_like(x), x], 2)
+        T = x.shape[2]
+        x = x.view(B, C, T // ft, ft, H // fs, fs, W // fs, fs).permute(0, 1, 3, 5, 7, 2, 4, 6)
+        x = x.reshape(B, C * ft * fs * fs, T // ft, H // fs, W // fs)
+        x = x.view(B, cout, C * ft * fs * fs // cout, T // ft, H // fs, W // fs).mean(2)
+        return x[:, :, 0]
+
+    def down(self, x, i):
+        p = f"encoder.down_blocks.{i}"
+        xc = x
+        for r in range(2):
+            x = self.res(x, f"{p}.resnets.{r}")
+        fs = 2 if i < 4 else 1
+        if i < 4:
+            x = F.pad(x, (0, 1, 0, 1))
+            w = self.w[f"{p}.downsampler.resample.1.weight"]
+            x = F.conv2d(x, w, self.w[f"{p}.downsampler.resample.1.bias"], stride=2)
+        return x + self.avg_down(xc, self.DIMS[i], self.DIMS[i + 1], 2 if self.TDOWN[i] else 1, fs)
+
+    def features(self, x):
+        """conv_in + the 5 down blocks: [1, 4, H, W] -> [1, 768, H/16, W/16]."""
+        x = self.conv(x, "encoder.conv_in")
+        for i in range(5):
+            x = self.down(x, i)
+            self.stats[f"d{i}"] = float(x.abs().max())
+        return x
+
+    def head(self, x):
+        """mid block + norm_out/SiLU/conv_out + quant_conv -> mu [1, 64, h, w]."""
+        x = self.res(x, "encoder.mid_block.resnets.0")
+        x = self.attn(x, "encoder.mid_block.attentions.0")
+        x = self.res(x, "encoder.mid_block.resnets.1")
+        self.stats["mid"] = float(x.abs().max())
+        x = F.silu(self.rmsn(x, "encoder.norm_out.gamma"))
+        x = self.conv(x, "encoder.conv_out")
+        x = F.conv2d(x, self.w["quant_conv.weight"], self.w["quant_conv.bias"])
+        return x[:, :64]
+
+    def __call__(self, img):
+        return self.head(self.features(img))
+
+
+def load_image(path, width=None, height=None):
+    """PNG/JPEG -> [1, 4, H, W] in [-1, 1] (RGB + alpha; alpha = 1 when the file has none). Optional resize."""
+    from PIL import Image
+    im = Image.open(path)
+    im = im.convert("RGBA")
+    if width and height and im.size != (width, height):
+        im = im.resize((width, height), Image.LANCZOS)
+    a = np.asarray(im).astype(np.float32) / 127.5 - 1.0
+    return torch.from_numpy(a).permute(2, 0, 1)[None].contiguous()
+
+
 def save_png(img, path):
     """img [1, 4, H, W] in [-1, 1] -> RGBA png (alpha kept, also an RGB-on-white copy)."""
     from PIL import Image

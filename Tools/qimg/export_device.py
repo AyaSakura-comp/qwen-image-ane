@@ -23,6 +23,7 @@ ap.add_argument("--dir", default=os.path.join(MODELS, "ane"))
 ap.add_argument("--te", default="te_lut8")
 ap.add_argument("--dit", default="dit_lut8")
 ap.add_argument("--vae", default="vae_lut8")
+ap.add_argument("--vae-enc", default="vae_enc", help="VAE encoder stage (convert_vae_enc.py); listed when present")
 a = ap.parse_args()
 A = a.dir
 
@@ -47,6 +48,9 @@ d = os.path.join(A, a.dit)
 for n in ["mod_table", "scale_out_table"]:
     np.load(os.path.join(d, n + ".npy")).astype(np.float32).tofile(os.path.join(d, n + ".f32"))
 
-json.dump({"te": a.te, "dit": a.dit, "vae": a.vae, "model": "Qwen-Image-2.1-Turbo (unsloth Q4_K_M GGUF) + Qwen3-VL-8B text encoder",
+bundle = {"te": a.te, "dit": a.dit, "vae": a.vae}
+if os.path.exists(os.path.join(A, a.vae_enc, "manifest.json")):
+    bundle["vae_enc"] = a.vae_enc
+json.dump({**bundle, "model": "Qwen-Image-2.1-Turbo (unsloth Q4_K_M GGUF) + Qwen3-VL-8B text encoder",
            "default_size": [1632, 1088]}, open(os.path.join(A, "qimage.json"), "w"), indent=1)
 print("done:", A)

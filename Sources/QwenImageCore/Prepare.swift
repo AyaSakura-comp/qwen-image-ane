@@ -23,7 +23,7 @@ public final class ANEPreparer {
         let cfgData = try Data(contentsOf: modelsDir.appendingPathComponent("qimage.json"))
         let cfg = (try JSONSerialization.jsonObject(with: cfgData) as? [String: Any]) ?? [:]
         var items: [Item] = []
-        for (key, def) in [("te", "te_lut8"), ("dit", "dit_lut8"), ("vae", "vae_lut8")] {
+        for (key, def) in [("te", "te_lut8"), ("dit", "dit_lut8"), ("vae", "vae_lut8"), ("vae_enc", "vae_enc")] {
             let dir = modelsDir.appendingPathComponent(cfg[key] as? String ?? def)
             guard let m = try? StageManifest(dir: dir) else { continue }   // stage not pushed yet
             for name in m.programs.keys.sorted() {

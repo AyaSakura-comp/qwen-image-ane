@@ -1,7 +1,10 @@
 // qimg — Qwen-Image-2.1-Turbo text-to-image on the Apple Neural Engine (macOS CLI over QwenImageCore).
 //   qimg --models <dir> [--width 1632 --height 1088 --seed 42 --resident --out out.png] "prompt"
 //   qimg --models <dir> --tokens "prompt"        (print token ids, for checking against the Python tokenizer)
+//   qimg --models <dir> --encode in.png [--size 1088x720] [--out recon.png]
+//        (VAE encoder on the ANE, timed; then decodes the latents again and prints the round-trip PSNR)
 import Foundation
+import ImageIO
 import QwenImageCore
 import GemmaPrompt
 
@@ -20,6 +23,7 @@ if let p = opt("--prefetch") { o.prefetch = Int(p)! }
 let out = opt("--out") ?? "qimg_\(o.width)x\(o.height)_s\(o.seed).png"
 let crop = opt("--crop") ?? "1620x1080"
 let tokensOnly = flag("--tokens")
+let encodePath = opt("--encode"), encodeSize = opt("--size")
 let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly = flag("--hashes")
 // --enhance: rewrite the prompt with Gemma 4 E2B on the ANE first (--enhance-only: print it and exit)
 let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
@@ -32,12 +36,40 @@ do {
         print(te.userTokens(prompt).map(String.init).joined(separator: " "))
         exit(0)
     }
+    if let path = encodePath {
+        let cfg = (try? JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw QIError.input("cannot read \(path)") }
+        var (w, h) = (cg.width, cg.height)
+        if let s = encodeSize?.split(separator: "x").compactMap({ Int($0) }), s.count == 2 { (w, h) = (s[0], s[1]) }
+        var t0 = Date()
+        let enc = try VAEEncoder(dir: models.appendingPathComponent(cfg["vae_enc"] as? String ?? "vae_enc"))
+        print(String(format: "encoder load %.2f s (%@)", Date().timeIntervalSince(t0), enc.sizes.map { "\($0.0)x\($0.1)" }.joined(separator: ",")))
+        let px = VAEEncoder.pixels(cg, width: w, height: h)
+        var lat: [Float] = []
+        for i in 0..<3 {
+            t0 = Date()
+            lat = try enc.encode(image: px, width: w, height: h)
+            print(String(format: "encode %dx%d run %d: %.0f ms", w, h, i, Date().timeIntervalSince(t0) * 1000))
+        }
+        let latOut = out.replacingOccurrences(of: ".png", with: "_enc_latents.f32")
+        try lat.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(fileURLWithPath: latOut))
+        t0 = Date()
+        let dec = try VAEDecoder(dir: models.appendingPathComponent(cfg["vae"] as? String ?? "vae_lut8"))
+        let img = try dec.decode(lat: lat, width: w, height: h)
+        var se = 0.0
+        for i in 0..<(3 * w * h) { let d = Double(img[i] - px[i]) / 2; se += d * d }
+        print(String(format: "decode %.0f ms; round-trip PSNR %.2f dB", Date().timeIntervalSince(t0) * 1000, 10 * log10(Double(3 * w * h) / se)))
+        try writePNG(makeImage(img, width: w, height: h)!, to: URL(fileURLWithPath: out))
+        print(out, latOut)
+        exit(0)
+    }
     if hashesOnly {
         // Precompute each program's ANE cache identity on the Mac (stored in the manifests as "ane_hashes"), so
         // the device can load compiled programs without weight files and without hashing gigabytes.
         let cfg = (try JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
-        for key in ["te", "dit", "vae"] {
-            let dir = models.appendingPathComponent(cfg[key] as? String ?? "")
+        for key in ["te", "dit", "vae", "vae_enc"] {
+            let dir = models.appendingPathComponent(cfg[key] as? String ?? (key == "vae_enc" ? "vae_enc" : ""))
             let murl = dir.appendingPathComponent("manifest.json")
             guard FileManager.default.fileExists(atPath: murl.path) else { continue }
             var man = (try JSONSerialization.jsonObject(with: Data(contentsOf: murl)) as? [String: Any]) ?? [:]

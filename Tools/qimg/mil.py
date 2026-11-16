@@ -164,6 +164,13 @@ class Fn:
     def silu(self, x, shape, name=None):
         return self.op(shape, f"silu(x = {x})", name)
 
+    def silu_tanh(self, x, shape, name=None):
+        """SiLU as h * (1 + tanh(h)), h = x/2. The ANE's native silu/sigmoid is a coarse approximation (abs error up
+        to 0.015 near |x| ~ 0.5; cos 0.9988 on VAE activations); its tanh is accurate to fp16 resolution."""
+        h = self.mul(x, self.scalar(0.5), shape)
+        t = self.add(self.tanh(h, shape), self.scalar(1.0), shape)
+        return self.mul(h, t, shape, name)
+
     def gelu_tanh(self, x, shape):
         m = self.strc("TANH_APPROXIMATION")
         return self.op(shape, f"gelu(mode = {m}, x = {x})")
@@ -265,6 +272,16 @@ class Fn:
         pd = self.ints([pad, pad, pad, pad])
         dl = self.ints([1, 1])
         gr = self.int1(1)
+        bias = f"bias = {b}, " if b is not None else ""
+        return self.op(shape, f"conv({bias}dilations = {dl}, groups = {gr}, pad = {pd}, pad_type = {pt}, strides = {st}, weight = {w}, x = {x})", name)
+
+    def conv_ex(self, x, w, b, shape, pad=(1, 1, 1, 1), strides=(1, 1), groups=1, name=None):
+        """General 2-D conv: pad = (top, bottom, left, right), strides, groups (weight [N, K/groups, kh, kw])."""
+        pt = self.strc("custom")
+        st = self.ints(list(strides))
+        pd = self.ints(list(pad))
+        dl = self.ints([1, 1])
+        gr = self.int1(groups)
         bias = f"bias = {b}, " if b is not None else ""
         return self.op(shape, f"conv({bias}dilations = {dl}, groups = {gr}, pad = {pd}, pad_type = {pt}, strides = {st}, weight = {w}, x = {x})", name)
 
