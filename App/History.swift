@@ -34,7 +34,7 @@ final class HistoryStore: ObservableObject {
 
     func reload() {
         let fm = FileManager.default
-        let pngs = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".png") && !$0.hasPrefix("._") }
+        let pngs = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { ($0.hasSuffix(".png") || $0.hasSuffix(".jpg")) && !$0.hasPrefix("._") }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         var out: [HistoryItem] = []
         for f in pngs {

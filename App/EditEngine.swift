@@ -8,8 +8,9 @@ enum EditEngine {
         guard let d = try? Data(contentsOf: modelsDir.appendingPathComponent("qimage.json")),
               let cfg = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
         let fm = FileManager.default
+        // the text encoder for edits is "te_edit" if present, else "te" (its programs carry the chunked-prefill procedure)
         return ["vision", "te_edit", "vae_enc"].allSatisfy { k in
-            guard let sub = cfg[k] as? String else { return false }
+            guard let sub = cfg[k] as? String ?? (k == "te_edit" ? cfg["te"] as? String : nil) else { return false }
             return fm.fileExists(atPath: modelsDir.appendingPathComponent(sub).appendingPathComponent("manifest.json").path)
         }
     }

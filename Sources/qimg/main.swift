@@ -32,6 +32,8 @@ let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
 let enhanceOnly = flag("--enhance-only"), enhance = flag("--enhance") || enhanceOnly
 let editTest = opt("--edit-test")
 let editImage = opt("--edit")
+// qimg --composite photo.png --crop-rect x,y,w,h --edited out.png --ellipse x0,y0,x1,y1 (fractions of the crop) --out o.png
+let compositeOrig = opt("--composite"), compositeCrop = opt("--crop-rect"), compositeEdited = opt("--edited"), compositeEll = opt("--ellipse")
 if let a = opt("--ref-area") { o.editRefArea = Double(a)! }   // qimg --models <pack> --edit in.png --width W --height H "instruction"
 let visionPack = opt("--vision"), visionImage = opt("--image"), visionSize = opt("--size"), visionDump = opt("--dump")
 let visionRepeat = Int(opt("--repeat") ?? "1")!, visionStream = flag("--stream")
@@ -133,6 +135,34 @@ do {
             print("prepared \(r.total): compiled \(r.compiled), cached \(r.cached), failed \(r.failed) in \(String(format: "%.0f", r.seconds))s")
             r.errors.forEach { print("  \($0)") }
         }
+        exit(0)
+    }
+    if let path = compositeOrig, let cr = compositeCrop, let ep = compositeEdited, let el = compositeEll {
+        func load(_ p: String) throws -> CGImage {
+            guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: p) as CFURL, nil), let i = CGImageSourceCreateImageAtIndex(s, 0, nil) else { throw QIError.input("cannot read \(p)") }
+            return i
+        }
+        let orig = try load(path), ed = try load(ep)
+        let c = cr.split(separator: ",").compactMap { Double($0) }, e = el.split(separator: ",").compactMap { Double($0) }
+        let crop = CGRect(x: c[0], y: c[1], width: c[2], height: c[3])
+        // mask: filled ellipse, dilated by 3% of the short side (as the app does for circle marks)
+        let mw = Int(crop.width / 4), mh = Int(crop.height / 4)
+        let mc = CGContext(data: nil, width: mw, height: mh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        mc.setFillColor(gray: 0, alpha: 1); mc.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
+        let d = 0.03 * Double(min(mw, mh))
+        let r = CGRect(x: e[0] * Double(mw) - d, y: e[1] * Double(mh) - d, width: (e[2] - e[0]) * Double(mw) + 2 * d, height: (e[3] - e[1]) * Double(mh) + 2 * d)
+        mc.setFillColor(gray: 1, alpha: 1)
+        mc.fillEllipse(in: CGRect(x: r.minX, y: Double(mh) - r.maxY, width: r.width, height: r.height))   // CG origin bottom-left
+        let t0 = Date()
+        // search region: the ellipse scaled 1.8x about its centre (as the app does)
+        let rc = CGContext(data: nil, width: mw, height: mh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        rc.setFillColor(gray: 0, alpha: 1); rc.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
+        let rr = r.insetBy(dx: -r.width * 0.4, dy: -r.height * 0.4)
+        rc.setFillColor(gray: 1, alpha: 1); rc.fillEllipse(in: CGRect(x: rr.minX, y: Double(mh) - rr.maxY, width: rr.width, height: rr.height))
+        let inp = ProcessInfo.processInfo.environment["QIMG_COMPOSITE_INPUT"].flatMap { try? load($0) }
+        let res = compositeEdit(original: orig, crop: crop, edited: ed, mask: mc.makeImage()!, input: inp, region: inp == nil ? nil : rc.makeImage()!)!
+        print(String(format: "composite %dx%d in %.2fs", res.width, res.height, Date().timeIntervalSince(t0)))
+        try writePNG(res, to: URL(fileURLWithPath: out))
         exit(0)
     }
     if let path = editImage {

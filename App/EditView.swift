@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import QwenImageCore
 
 /// One annotation on the edit canvas, in normalised image coordinates (0...1), so it renders at any size.
 struct Mark: Identifiable {
@@ -23,7 +24,8 @@ final class EditState: ObservableObject {
     /// full-screen markup editor ("小畫家") is shown; set when a new photo is loaded
     @Published var markup = false
 
-    func load(_ img: UIImage) { image = img.normalizedUp(); marks = []; result = nil; markup = true }
+    /// Photos are kept upright, in sRGB and at most ~12 MP (a 48 MP shot would need ~200 MB per copy).
+    func load(_ img: UIImage) { image = img.normalizedUp().limited(pixels: 12_200_000); marks = []; result = nil; markup = true }
 
     /// The picture sent to the model: the photo with the user's circles / strokes drawn into it (Qwen-Image-2.1 reads
     /// such annotations as "edit here"), resized to `size`.
@@ -51,32 +53,95 @@ final class EditState: ObservableObject {
         }
     }
 
-    /// Edit sizes (the VAE-encoder pack has exactly these): the one closest to the photo's aspect ratio.
-    static let sizes: [CGSize] = [CGSize(width: 1088, height: 736), CGSize(width: 736, height: 1088), CGSize(width: 1024, height: 1024),
-                                  CGSize(width: 1024, height: 768), CGSize(width: 768, height: 1024)]
+    /// Edit sizes (the VAE-encoder pack has these and their 1/4-area references). All are ~3000 tokens = 24 chunks
+    /// of 128, the A16's most efficient attention tiling: 3:2 1088x704, 4:3 1024x768 (iPhone photos), 1:1 864x864.
+    static let sizes: [CGSize] = [CGSize(width: 1088, height: 704), CGSize(width: 704, height: 1088), CGSize(width: 1024, height: 768),
+                                  CGSize(width: 768, height: 1024), CGSize(width: 864, height: 864)]
     var targetSize: CGSize {
-        guard let image else { return CGSize(width: 1024, height: 1024) }
+        guard let image else { return CGSize(width: 1024, height: 768) }
         let ar = image.size.width / max(image.size.height, 1)
         return EditState.sizes.min { abs(log($0.width / $0.height / ar)) < abs(log($1.width / $1.height / ar)) }!
     }
 
-    /// The annotated photo centre-cropped to the target aspect ratio and resized to the target size.
-    func annotatedCropped() -> UIImage? {
-        guard let image else { return nil }
-        let full = annotated(size: image.size) ?? image
+    /// Region of the photo (pixels, top-left origin) that is centre-cropped to the edit aspect ratio.
+    var cropRect: CGRect {
+        guard let image else { return .zero }
         let ts = targetSize, ar = ts.width / ts.height
         var crop = CGRect(origin: .zero, size: image.size)
         if image.size.width / image.size.height > ar { crop.size.width = image.size.height * ar; crop.origin.x = (image.size.width - crop.width) / 2 }
         else { crop.size.height = image.size.width / ar; crop.origin.y = (image.size.height - crop.height) / 2 }
-        let f = UIGraphicsImageRendererFormat(); f.scale = 1
-        return UIGraphicsImageRenderer(size: ts, format: f).image { _ in
+        return crop
+    }
+
+    static func srgbFormat() -> UIGraphicsImageRendererFormat {
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.preferredRange = .standard   // 8-bit sRGB, as the model was trained
+        return f
+    }
+
+    /// The annotated photo centre-cropped to the target aspect ratio and resized to the target size (sRGB).
+    func annotatedCropped() -> UIImage? {
+        guard let image else { return nil }
+        let full = annotated(size: image.size) ?? image
+        let ts = targetSize, crop = cropRect
+        return UIGraphicsImageRenderer(size: ts, format: EditState.srgbFormat()).image { _ in
             full.draw(in: CGRect(x: -crop.minX * ts.width / crop.width, y: -crop.minY * ts.height / crop.height,
                                  width: image.size.width * ts.width / crop.width, height: image.size.height * ts.height / crop.height))
         }
     }
+
+    /// Puts the edit back into the full-resolution photo (only where the user marked, plus what the model changed
+    /// nearby); nil without marks (global edits keep the model output).
+    func compositor(input: UIImage) -> ((CGImage) -> CGImage?)? {
+        guard let image, !marks.isEmpty, let inputCG = input.cgImage else { return nil }
+        let crop = cropRect
+        guard let orig = UIGraphicsImageRenderer(size: image.size, format: EditState.srgbFormat()).image(actions: { _ in
+            image.draw(at: .zero) }).cgImage else { return nil }
+        // masks at 1/4 of the crop size, marks mapped from photo-normalised to crop-local coordinates
+        let ms = CGSize(width: (crop.width / 4).rounded(), height: (crop.height / 4).rounded())
+        let short = min(ms.width, ms.height)
+        func local(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: (p.x * image.size.width - crop.minX) / crop.width * ms.width, y: (p.y * image.size.height - crop.minY) / crop.height * ms.height)
+        }
+        func draw(grow: CGFloat, ellipseScale: CGFloat) -> CGImage? {
+            let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.preferredRange = .standard
+            return UIGraphicsImageRenderer(size: ms, format: f).image { ctx in
+                let c = ctx.cgContext
+                c.setFillColor(UIColor.black.cgColor); c.fill(CGRect(origin: .zero, size: ms))
+                c.setFillColor(UIColor.white.cgColor); c.setStrokeColor(UIColor.white.cgColor)
+                c.setLineCap(.round); c.setLineJoin(.round)
+                for m in marks {
+                    let pts = m.points.map(local)
+                    let lw = m.width * min(image.size.width, image.size.height) / crop.width * ms.width
+                    switch m.kind {
+                    case .ellipse:
+                        guard pts.count == 2 else { continue }
+                        var r = CGRect(x: min(pts[0].x, pts[1].x), y: min(pts[0].y, pts[1].y), width: abs(pts[1].x - pts[0].x), height: abs(pts[1].y - pts[0].y))
+                        r = r.insetBy(dx: -r.width * (ellipseScale - 1) / 2 - grow - lw, dy: -r.height * (ellipseScale - 1) / 2 - grow - lw)
+                        c.fillEllipse(in: r)
+                    case .stroke:
+                        guard let f0 = pts.first else { continue }
+                        c.setLineWidth(lw + 2 * grow)
+                        c.beginPath(); c.move(to: f0); pts.dropFirst().forEach { c.addLine(to: $0) }; c.strokePath()
+                    }
+                }
+            }.cgImage
+        }
+        guard let mask = draw(grow: 0.03 * short, ellipseScale: 1), let region = draw(grow: 0.10 * short, ellipseScale: 1.8) else { return nil }
+        return { edited in compositeEdit(original: orig, crop: crop, edited: edited, mask: mask, input: inputCG, region: region) }
+    }
 }
 
 extension UIImage {
+    /// Downscaled (keeping aspect) so that width x height <= `pixels`.
+    func limited(pixels: CGFloat) -> UIImage {
+        let n = size.width * size.height * scale * scale
+        guard n > pixels else { return self }
+        let k = (pixels / n).squareRoot()
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1
+        let sz = CGSize(width: (size.width * scale * k).rounded(), height: (size.height * scale * k).rounded())
+        return UIGraphicsImageRenderer(size: sz, format: f).image { _ in draw(in: CGRect(origin: .zero, size: sz)) }
+    }
+
     /// Pixels in .up orientation (photos from the camera carry EXIF rotation).
     func normalizedUp() -> UIImage {
         guard imageOrientation != .up else { return self }
@@ -216,7 +281,8 @@ struct EditView: View {
             Button {
                 focused = false
                 guard let ann = st.annotatedCropped() else { return }
-                model.edit(image: ann, references: st.references, instruction: st.instruction) { st.result = $0; st.showResult = true }
+                model.edit(image: ann, references: st.references, instruction: st.instruction,
+                           composite: st.compositor(input: ann)) { st.result = $0; st.showResult = true }
             } label: {
                 Label(model.running ? model.stage : "開始編輯", systemImage: "wand.and.stars")
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)

@@ -270,6 +270,21 @@ final class GeneratorModel: ObservableObject {
                 runEdit(cg: img, instruction: prompt) { [weak self] _ in self?.note("auto-edit done") }
             } else { note("auto-edit: Documents/edit_in.png missing") }
         }
+        else if a.contains("--auto-edit-photo") {
+            // test: the full photo flow on Documents/edit_photo.jpg: mark an ellipse (--ellipse x0,y0,x1,y1 as photo
+            // fractions), crop + resize, edit, composite back into the full-resolution photo
+            if let img = UIImage(contentsOfFile: docs.appendingPathComponent("edit_photo.jpg").path) {
+                editState.load(img); editState.markup = false
+                let e = (a.firstIndex(of: "--ellipse").map { a[$0 + 1] } ?? "0.12,0.84,0.31,0.995").split(separator: ",").compactMap { Double($0) }
+                editState.marks = [Mark(kind: .ellipse, points: [CGPoint(x: e[0], y: e[1]), CGPoint(x: e[2], y: e[3])], color: .red, width: 0.008)]
+                editState.instruction = prompt
+                if let ann = editState.annotatedCropped() {
+                    edit(image: ann, references: [], instruction: prompt, composite: editState.compositor(input: ann)) { [weak self] r in
+                        self?.note("auto-edit-photo done: \(Int(r.size.width))x\(Int(r.size.height))")
+                    }
+                }
+            } else { note("auto-edit-photo: Documents/edit_photo.jpg missing") }
+        }
         else if a.contains("--prepare") { prepare(thenGenerate: a.contains("--auto-generate")) }
         else if a.contains("--auto-generate") { generate() }
         else { checkCache(exitWhenDone: false) }
@@ -522,7 +537,8 @@ final class GeneratorModel: ObservableObject {
     /// Edit `image` (photo with the user's annotations drawn in) following `instruction`, optionally with extra
     /// reference photos. Runs the Qwen-Image-2.1 edit path on the ANE once its engine (VAE encoder, Qwen3-VL vision
     /// encoder, reference tokens in the DiT) is installed.
-    func edit(image: UIImage, references: [UIImage], instruction: String, done: @escaping (UIImage) -> Void) {
+    func edit(image: UIImage, references: [UIImage], instruction: String, composite: ((CGImage) -> CGImage?)? = nil,
+              done: @escaping (UIImage) -> Void) {
         guard !running else { return }
         guard EditEngine.available(modelsDir: modelsDir) else {
             editNote = "編輯引擎（VAE 編碼器、視覺編碼器）還在移植到 ANE，完成後會自動啟用"
@@ -530,11 +546,12 @@ final class GeneratorModel: ObservableObject {
             return
         }
         editNote = nil
-        EditEngine.run(model: self, image: image, references: references, instruction: instruction, done: done)
+        guard let cg = image.cgImage else { return }
+        runEdit(cg: cg, instruction: instruction, composite: composite, done: done)
     }
 
     /// Runs an edit as a background-capable job; the result also goes to the gallery.
-    func runEdit(cg: CGImage, instruction: String, done: @escaping (UIImage) -> Void) {
+    func runEdit(cg: CGImage, instruction: String, composite: ((CGImage) -> CGImage?)? = nil, done: @escaping (UIImage) -> Void) {
         guard !running else { return }
         begin("Editing")
         let models = modelsDir, runtime = runtimeDir, docsDir = docs, seed = self.seed
@@ -563,14 +580,23 @@ final class GeneratorModel: ObservableObject {
                         if s != last { last = s; self.note(String(format: "[%5.1f%%] %@ (t=%.0fs)", f * 100, s, Date().timeIntervalSince(self.started))) }
                     }
                 }
-                let out = makeImage(r.rgba, width: r.width, height: r.height)
+                let modelOut = makeImage(r.rgba, width: r.width, height: r.height)
+                // full-resolution photo with the edit composited in (marked edits), else the model output
+                let tc = Date()
+                let out = modelOut.flatMap { m in composite?(m) ?? m }
+                let compositeSeconds = Date().timeIntervalSince(tc)
                 let outDir = docsDir.appendingPathComponent("outputs", isDirectory: true)
                 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-                let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
-                if let out { try? writePNG(out, to: file) }
+                let big = (out?.width ?? 0) * (out?.height ?? 0) > 2_000_000
+                let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).\(big ? "jpg" : "png")")
+                if let out {
+                    if big, let d = UIImage(cgImage: out).jpegData(compressionQuality: 0.92) { try? d.write(to: file) }
+                    else { try? writePNG(out, to: file) }
+                }
+                var tm = r.timings; tm["composite"] = compositeSeconds
                 let item = HistoryItem(file: file.lastPathComponent, prompt: "✏️ " + instruction, enhancedPrompt: nil,
-                                       width: r.width, height: r.height, seed: seed, seconds: r.timings["total"], date: Date(),
-                                       timings: r.timings, thermalStart: nil)
+                                       width: out?.width ?? r.width, height: out?.height ?? r.height, seed: seed,
+                                       seconds: r.timings["total"], date: Date(), timings: tm, thermalStart: nil)
                 Task { @MainActor in
                     guard let self else { return }
                     if let out { done(UIImage(cgImage: out)); self.history.add(item) }
