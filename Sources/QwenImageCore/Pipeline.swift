@@ -163,6 +163,11 @@ public final class QwenImagePipeline {
         let venc = try VAEEncoder(dir: dir("vae_enc", "vae_enc"))
         let ref = try venc.encode(cgImage: image, width: o.width, height: o.height)
         t["vae_encode"] = Date().timeIntervalSince(tv)
+        if let dd = ProcessInfo.processInfo.environment["QIMG_DUMP_DIR"] {   // debugging: intermediate tensors
+            let u = URL(fileURLWithPath: dd)
+            func w(_ a: [Float], _ n: String) { try? a.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: u.appendingPathComponent(n)) }
+            w(vo.embeds, "d_vision.f32"); w(vo.deepstack.flatMap { $0 }, "d_deep.f32"); w(ctx, "d_ctx.f32"); w(ref, "d_ref.f32")
+        }
         try cancelled()
         // 4. DiT: reference prefix once, then 8 steps
         let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,

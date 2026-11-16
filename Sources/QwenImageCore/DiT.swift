@@ -188,11 +188,15 @@ public final class DiTRunner {
     /// softmax op C=128 96 ms; explicit C=256 KB=1 70 ms; C=512 KB=2 64.5 ms (larger chunks reuse K/V, the
     /// key split keeps each [32,512,1570] score block at the size where the elementwise passes stay fast).
     func imageAttention(T: Int, chunks n: Int) throws -> Program {
-        let (CA, KB) = n % 4 == 0 ? (4 * C, 2) : n % 2 == 0 ? (2 * C, 1) : (C, 1)
+        let (CA, KB0) = n % 4 == 0 ? (4 * C, 2) : n % 2 == 0 ? (2 * C, 1) : (C, 1)
+        // The row sums / PV products accumulate over the keys of a block: keep blocks <= ~1600 keys, otherwise small
+        // softmax weights are lost in fp16 and attention gets too peaky (edits with ~6200 keys came out over-sharpened).
+        var KB = max(KB0, (T + 1599) / 1600)
+        if let e = ProcessInfo.processInfo.environment["QIMG_ATTN_KB"], let k = Int(e) { KB = k }
         return try imageAttention(T: T, rows: CA, KB: KB)
     }
     func imageAttention(T: Int, rows CA: Int, KB: Int) throws -> Program {
-        if let p = attnImage[T * 100_000 + CA] { return p }
+        if let p = attnImage[T * 100_000 + CA * 10 + KB] { return p }
         let name = "attn_c\(CA)_t\(T)_kb\(KB)"
         try attentionMIL(C: CA, T: T, KB: KB).write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
         let e = ProgramEntry(name: name, mil: name + ".mil", bin: nil, procs: [ProcSpec(name: "p0_attn",
@@ -201,7 +205,7 @@ public final class DiTRunner {
             outputs: [TensorSpec(name: "o_o", shape: [1, CA, H])])], weightBytes: 0)
         let p = try Program(entry: e, dir: runtimeDir)
         p.bindAll(pool)
-        attnImage[T * 100_000 + CA] = p
+        attnImage[T * 100_000 + CA * 10 + KB] = p
         return p
     }
 

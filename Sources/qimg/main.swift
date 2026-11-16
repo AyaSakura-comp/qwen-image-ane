@@ -190,7 +190,7 @@ do {
         let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: FileManager.default.temporaryDirectory.appendingPathComponent("qimg-runtime"))
         let lat = try pipe.editFromConditioning(ctx: useRef ? ra : ctx, rows: toks.rows, visionStart: toks.visionStart, V: V,
                                                 ref: try f32("ref_tok.f32"), hr: rhw[0], wr: rhw[1], width: W, height: Hh,
-                                                seed: 42, resident: o.resident, out: URL(fileURLWithPath: out))
+                                                seed: o.seed, resident: o.resident, out: URL(fileURLWithPath: out))
         if let rl = try? f32("ref_lat.f32") { print(String(format: "latents cos vs fp32 reference: %.5f", cosv(lat, rl))) }
         print(out)
         exit(0)
