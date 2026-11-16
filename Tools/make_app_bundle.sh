@@ -13,8 +13,8 @@ PACK=${1:-$ROOT/models/ane_phone}; WITH=0; [ "$2" = "--with-weights" ] && WITH=1
 OUT=$ROOT/AppModels
 rm -rf "$OUT"; mkdir -p "$OUT"
 cp "$PACK/qimage.json" "$OUT/"
-read TE DIT VAE < <(python3 -c "import json;c=json.load(open('$PACK/qimage.json'));print(c['te'],c['dit'],c['vae'])")
-for d in $TE $DIT $VAE; do
+STAGES=$(python3 -c "import json;c=json.load(open('$PACK/qimage.json'));print(' '.join(sorted({c[k] for k in ('te','dit','vae','vae_enc','vision','te_edit') if k in c})))")
+for d in $STAGES; do
   mkdir -p "$OUT/$d"
   progbins=$(python3 -c "import json;m=json.load(open('$PACK/$d/manifest.json'));print(' '.join(e['bin'] for e in m['programs'].values() if e.get('bin')))")
   for f in $(ls "$PACK/$d"); do
@@ -24,7 +24,7 @@ for d in $TE $DIT $VAE; do
   done
 done
 # stale stages: only manifest + MIL (for --purge)
-for s in $ROOT/models/ane/te_lut8 $ROOT/models/ane/dit_lut8 $ROOT/models/ane/vae_lut8 $PACK/dit_lut4; do
+for s in $ROOT/models/ane/te_lut8 $ROOT/models/ane/dit_lut8 $ROOT/models/ane/vae_lut8 $PACK/dit_lut4 $PACK/te_lut4; do
   [ -f "$s/manifest.json" ] || continue
   n=stale_$(basename "$(dirname "$s")")_$(basename "$s"); mkdir -p "$OUT/$n"
   cp "$s/manifest.json" "$OUT/$n/"; cp "$s"/*.mil "$OUT/$n/" 2>/dev/null || true

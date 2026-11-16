@@ -17,10 +17,10 @@ prepare() {
 }
 cd "$PACK"
 dot_clean -m "$PACK" 2>/dev/null || true
-read TE DIT VAE < <(python3 -c "import json;c=json.load(open('qimage.json'));print(c['te'],c['dit'],c['vae'])")
-grep -q ane_hashes "$DIT/manifest.json" || { echo "run: qimg --models $PACK --hashes  first"; exit 1; }
+STAGES=$(python3 -c "import json;c=json.load(open('qimage.json'));print(' '.join([c[k] for k in ('vae','vae_enc','vision','te','dit') if k in c]))")
+for d in $STAGES; do grep -q ane_hashes "$d/manifest.json" || { echo "run: qimg --models $PACK --hashes  first ($d)"; exit 1; }; done
 $CP --source qimage.json --destination Documents/models/qimage.json >/dev/null
-for d in $VAE $TE $DIT; do
+for d in $STAGES; do
   echo "== $d ($(du -sh $d | cut -f1))"
   # everything except the weight files first (manifest, MIL, tables, tokenizer, embeddings)
   for f in $(ls $d | grep -v '\.bin$'); do $CP --source $d/$f --destination Documents/models/$d/$f >/dev/null; done

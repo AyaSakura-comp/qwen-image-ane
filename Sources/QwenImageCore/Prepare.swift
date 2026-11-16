@@ -115,10 +115,10 @@ extension ANEPreparer {
     /// Remove every compiled program listed in any stage manifest under modelsDir from aned's cache (also stale stages
     /// no longer named in qimage.json). aned keeps compiled programs outside the app container, so deleting the app does
     /// not free them; this does. Returns (programs with hashes, removed or absent afterwards).
-    public static func purgeAll(modelsDir: URL) -> (total: Int, purged: Int, dirs: [String]) {
+    public static func purgeAll(modelsDir: URL, onlyStale: Bool = false) -> (total: Int, purged: Int, dirs: [String]) {
         let fm = FileManager.default
         var total = 0, purged = 0, dirs: [String] = []
-        for sub in ((try? fm.contentsOfDirectory(atPath: modelsDir.path)) ?? []).sorted() {
+        for sub in ((try? fm.contentsOfDirectory(atPath: modelsDir.path)) ?? []).sorted() where !onlyStale || sub.hasPrefix("stale_") {
             let dir = modelsDir.appendingPathComponent(sub)
             guard let m = try? StageManifest(dir: dir) else { continue }
             dirs.append(sub)
@@ -129,7 +129,7 @@ extension ANEPreparer {
                 if ANEProgram.purgeCompiledMIL(mil, hashes: h) { purged += 1 }
             }
         }
-        try? fm.removeItem(at: modelsDir.appendingPathComponent("prepared.json"))
+        if !onlyStale { try? fm.removeItem(at: modelsDir.appendingPathComponent("prepared.json")) }
         return (total, purged, dirs)
     }
 }
