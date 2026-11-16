@@ -39,9 +39,31 @@ final class BackgroundJob {
         if #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask { t.progress.totalUnitCount = 1000 }
     }
 
-    /// iOS ended the continued-processing task while the app was in the foreground: keep working without it
-    /// (a foreground app is not suspended); only a backgrounded job has to stop.
+    /// iOS ended the continued-processing task: the job keeps running without it.
     var detached = false
+    /// called (on the expiration thread) with "app is in the foreground"
+    var onExpire: ((Bool) -> Void)?
+    private var grace: UIBackgroundTaskIdentifier = .invalid
+    func beginGraceTime() {
+        guard grace == .invalid else { return }
+        grace = UIApplication.shared.beginBackgroundTask(withName: "qimg-grace") { [weak self] in self?.endGraceTime() }
+    }
+    func endGraceTime() {
+        DispatchQueue.main.async { [self] in
+            if grace != .invalid { UIApplication.shared.endBackgroundTask(grace); grace = .invalid }
+        }
+    }
+
+    /// Blocks the job thread until the app is in the foreground (or the job is cancelled / timeout).
+    func waitForForeground(timeout: TimeInterval = 3600) -> Bool {
+        let t0 = Date()
+        while !AppActivity.shared.foreground {
+            if cancelled || Date().timeIntervalSince(t0) > timeout { return false }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        Thread.sleep(forTimeInterval: 0.5)   // let the ANE service settle after resuming
+        return !cancelled
+    }
 
     func report(title: String, stage: String, fraction: Double) {
         guard !detached, #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask else { return }
@@ -53,6 +75,7 @@ final class BackgroundJob {
     }
 
     func finish(success: Bool) {
+        endGraceTime()
         guard !detached, #available(iOS 26.0, *), let t = task as? BGContinuedProcessingTask else { return }
         t.progress.completedUnitCount = t.progress.totalUnitCount
         t.setTaskCompleted(success: success)
@@ -83,14 +106,15 @@ final class JobRunner {
                 guard let t = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
                 let job = BackgroundJob(task: t)
                 t.expirationHandler = {
+                    // iOS ended the continued-processing task. Never abort the job for that: finish the task, ask
+                    // for the usual ~30 s of background time, and keep going. If iOS then suspends the app, the job
+                    // thread simply freezes and continues when the app is opened again; a denoise step whose ANE
+                    // request was aborted by the suspension is redone (Options.waitToRetry).
                     job.expired = true
-                    if AppActivity.shared.foreground {
-                        job.detached = true
-                        t.setTaskCompleted(success: false)
-                        print("QIMG continued-processing task expired in the foreground; continuing without it")
-                    } else {
-                        job.cancelled = true
-                    }
+                    job.detached = true
+                    t.setTaskCompleted(success: false)
+                    DispatchQueue.main.async { job.beginGraceTime() }
+                    job.onExpire?(AppActivity.shared.foreground)
                 }
                 onMode(true)
                 JobRunner.thread { work(job) }

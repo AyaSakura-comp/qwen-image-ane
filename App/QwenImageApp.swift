@@ -401,6 +401,21 @@ final class GeneratorModel: ObservableObject {
             opts.width = size.width; opts.height = size.height; opts.seed = seed
             opts.resident = false; opts.prefetch = 2
             opts.shouldCancel = { job.cancelled }
+            job.onExpire = { fg in
+                Task { @MainActor in
+                    self?.note(fg ? "iOS ended the background task (app in the foreground): continuing"
+                                  : "iOS ended the background task: continuing; if iOS pauses the app, it resumes when you open it")
+                }
+            }
+            opts.waitToRetry = { err in
+                Task { @MainActor in
+                    self?.note("step interrupted (\(err.localizedDescription)); waiting for the app to be in the foreground to redo it")
+                    self?.stage = "已暫停：回到 App 會從這一步繼續"
+                }
+                let ok = job.waitForForeground()
+                if ok { Task { @MainActor in self?.note("resuming") } }
+                return ok
+            }
             // ANE-optimized path (all networks on the Neural Engine). --gpu enables the GPU-attention hybrid
             // (foreground only).
             opts.gpuAttention = ProcessInfo.processInfo.arguments.contains("--gpu")
@@ -454,9 +469,9 @@ final class GeneratorModel: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     let cancelled = error.localizedDescription.contains("cancelled")
-                    self.note(cancelled ? (!job.expired ? "Cancelled (Cancel was tapped)" : "Stopped by iOS (background time ran out) — open the app and tap Generate again")
+                    self.note(cancelled ? "Cancelled (Cancel was tapped)"
                                         : "ERROR \(error.localizedDescription)")
-                    if cancelled { self.stage = !job.expired ? "Cancelled" : "Stopped by iOS" }
+                    if cancelled { self.stage = "已取消" }
                     self.end(job, success: false)
                 }
             }

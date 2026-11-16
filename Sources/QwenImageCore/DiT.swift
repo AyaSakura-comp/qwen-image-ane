@@ -141,6 +141,11 @@ public final class DiTRunner {
     let runtimeDir: URL
     public var timings = DiTTimings()
     public var shouldCancel: (() -> Bool)? = nil
+    /// Called when a denoise step fails (e.g. the ANE request was aborted because iOS suspended the app): block until
+    /// it is sensible to retry (app back in the foreground) and return true to redo the step from its start, or false
+    /// to give up. Steps are pure functions of the latents at their start, so completed steps are never redone.
+    public var waitToRetry: ((Error) -> Bool)? = nil
+    public private(set) var retries = 0
     /// Image-block attention on the GPU (ANE/GPU hybrid: qkv/post on the ANE, MPSGraph SDPA on the GPU, overlapped).
     /// Default on when a Metal device exists (macOS 15 / iOS 18); QIMG_GPU_ATTN=0 forces the ANE-only path.
     /// May be switched between runs (e.g. off while an iOS app is in the background without GPU entitlement);
@@ -335,9 +340,18 @@ public final class DiTRunner {
                     hybrid = nil
                 }
             }
-            if v == nil {
-                if ai == nil { ai = try imageAttention(T: T, chunks: Sp / C) }
-                v = try stepANE(row: i + 1, latp: latp, ai: ai!, L: L, S: S, T: T, cos: ic, sin: isn, txtKV: txtKV, progress: prog)
+            var attempt = 0
+            while v == nil {
+                do {
+                    if ai == nil { ai = try imageAttention(T: T, chunks: Sp / C) }
+                    v = try stepANE(row: i + 1, latp: latp, ai: ai!, L: L, S: S, T: T, cos: ic, sin: isn, txtKV: txtKV, progress: prog)
+                } catch {
+                    if shouldCancel?() == true { throw error }
+                    attempt += 1
+                    guard attempt <= 5, let w = waitToRetry, w(error) else { throw error }
+                    retries += 1
+                    blocks.reset(dropLoaded: true)
+                }
             }
             let dt = sigmas[i + 1] - sigmas[i]
             for j in 0..<(S * 64) { lat[j] += dt * Float(v![j]) }

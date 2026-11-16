@@ -17,6 +17,9 @@ public final class QwenImagePipeline {
         public var gpuAllowed: (() -> Bool)? = nil
         /// Polled between programs; returning true aborts with QIError.input("cancelled").
         public var shouldCancel: (() -> Bool)? = nil
+        /// A stage failed mid-way (iOS suspended the app and aborted the ANE request): block until it can be retried
+        /// and return true to redo just that stage / denoise step, false to fail.
+        public var waitToRetry: ((Error) -> Bool)? = nil
         public init() {}
     }
 
@@ -43,28 +46,44 @@ public final class QwenImagePipeline {
     }
 
     /// progress(stage, fraction 0...1 of the whole job)
-    public func generate(prompt: String, options o: Options, progress: ((String, Double) -> Void)? = nil) throws -> Result {
+    public func generate(prompt: String, options o: Options, progress progressIn: ((String, Double) -> Void)? = nil) throws -> Result {
+        // progress only ever moves forward (iOS reads a falling value as a stalled background task)
+        var maxF = 0.0
+        let progress: (String, Double) -> Void = { s, f in maxF = max(maxF, f); progressIn?(s, maxF) }
+        /// run a stage, retrying it after a failure if the caller allows (cancel always wins)
+        func retrying<T>(_ body: () throws -> T) throws -> T {
+            var n = 0
+            while true {
+                do { return try body() } catch {
+                    n += 1
+                    if o.shouldCancel?() == true || n > 5 { throw error }
+                    guard let w = o.waitToRetry, w(error) else { throw error }
+                }
+            }
+        }
         guard o.width % 16 == 0, o.height % 16 == 0 else { throw QIError.input("width/height must be multiples of 16") }
         var t: [String: Double] = [:]
         let T0 = Date()
         let compiles0 = aneCompileCount
         // stage weights in the progress bar: text 0.08, DiT 0.86, VAE 0.06
-        progress?("Loading text encoder", 0)
+        progress("Loading text encoder", 0)
         let te = try TextEncoder(dir: teDir)
         te.shouldCancel = o.shouldCancel
-        let (emb, L, tte) = try te.encode(prompt, resident: o.resident) { i, n in
-            progress?("Text encoder \(i)/\(n)", 0.08 * Double(i) / Double(n))
-        }
+        let (emb, L, tte) = try retrying { try te.encode(prompt, resident: o.resident) { i, n in
+            progress("Text encoder \(i)/\(n)", 0.08 * Double(i) / Double(n))
+        } }
         t["text_encoder"] = tte
-        progress?("Loading diffusion transformer", 0.08)
+        progress("Loading diffusion transformer", 0.08)
         let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,
                                 runtimeDir: runtimeDir.appendingPathComponent("dit"), gpuAttention: o.gpuAttention)
         dit.gpuAllowed = o.gpuAllowed
         t["dit_load"] = dit.timings.load
         dit.shouldCancel = o.shouldCancel
-        let lat = try dit.run(emb: emb, L: L, width: o.width, height: o.height, seed: o.seed) { s, f in
-            progress?(s, 0.08 + 0.86 * f)
-        }
+        dit.waitToRetry = o.waitToRetry
+        let lat = try retrying { try dit.run(emb: emb, L: L, width: o.width, height: o.height, seed: o.seed) { s, f in
+            progress(s, 0.08 + 0.86 * f)
+        } }
+        t["retries"] = Double(dit.retries)
         t["dit_text"] = dit.timings.text
         t["denoise"] = dit.timings.denoise
         t["block_loads"] = dit.blockLoadSeconds
@@ -73,15 +92,15 @@ public final class QwenImagePipeline {
         for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
         for (k, v) in dit.timings.phase { t["phase_" + k] = v }
         dit.release()
-        progress?("VAE decoder", 0.94)
+        progress("VAE decoder", 0.94)
         let tv = Date()
         let vae = try VAEDecoder(dir: vaeDir)
         if o.shouldCancel?() == true { throw QIError.input("cancelled") }
-        let img = try vae.decode(lat: lat, width: o.width, height: o.height) { f in progress?("VAE decoder", 0.94 + 0.06 * f) }
+        let img = try retrying { try vae.decode(lat: lat, width: o.width, height: o.height) { f in progress("VAE decoder", 0.94 + 0.06 * f) } }
         t["vae"] = Date().timeIntervalSince(tv)
         t["total"] = Date().timeIntervalSince(T0)
         t["ane_compiles"] = Double(aneCompileCount - compiles0)   // > 1 (the per-prompt attention) means the cache was purged
-        progress?("Done", 1)
+        progress("Done", 1)
         return Result(rgba: img, latents: lat, width: o.width, height: o.height, timings: t, promptTokens: L)
     }
 }

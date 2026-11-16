@@ -125,6 +125,11 @@ final class ProgramStream {
     }
 
     func preloadAll() throws { for i in 0..<names.count { _ = try get(i) } }
+    /// Forget failed loads (and, with `dropLoaded`, loaded programs) so they are loaded again (retry after iOS
+    /// suspended the app mid-step).
+    func reset(dropLoaded: Bool) {
+        lock.lock(); errors.removeAll(); if dropLoaded { slots.removeAll() }; lock.unlock()
+    }
     func releaseAll() { lock.lock(); slots.removeAll(); lock.unlock() }
 }
 
