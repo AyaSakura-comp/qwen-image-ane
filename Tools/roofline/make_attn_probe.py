@@ -13,7 +13,7 @@ for cfg in sys.argv[2:]:
     fn = Fn("p0_attn", ins, Weights())
     o = A.attn_body(fn, "a_q", "b_k", "c_v", kind, C, H, T, KB)
     fn.reshape(fn.transpose(o, [0, 2, 1, 3], [1, C, H, A.HD]), [1, C, H * A.HD], name="o_o"); fn.output("o_o")
-    n = (3072 // C) * (32 // H)
+    n = (int(os.environ.get("NQ", "3072")) // C) * (32 // H)
     name = f"attn_{kind}_c{C}_h{H}_kb{KB}__n{n}"
     open(os.path.join(out, name + ".mil"), "w").write(program_text([fn]))
     man["programs"][name] = {"name": name, "mil": name + ".mil", "bin": None,

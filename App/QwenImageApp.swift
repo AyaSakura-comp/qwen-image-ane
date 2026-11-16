@@ -58,6 +58,16 @@ final class GeneratorModel: ObservableObject {
     @Published var lastItem: HistoryItem?
     lazy var history = HistoryStore(dir: docs.appendingPathComponent("outputs", isDirectory: true))
     let editState = EditState()
+    /// GPU (Metal) takes part of the edit's attention, overlapped with the ANE (foreground only)
+    /// A16: the GPU is slower than the ANE for the edit's attention and slows the ANE down (24.5 vs 14.6 s/step), so
+    /// edits run ANE-only unless --gpu.
+    var editUsesGPU: Bool { ProcessInfo.processInfo.arguments.contains("--gpu") }
+    /// reference image area relative to the output: 0.25 keeps fidelity (Mac A/B) and cuts the attention keys by ~40%
+    var editRefArea: Double {
+        let a = ProcessInfo.processInfo.arguments
+        if let i = a.firstIndex(of: "--ref-area"), i + 1 < a.count, let v = Double(a[i + 1]) { return v }
+        return 0.25
+    }
     @Published var editNote: String?
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -162,6 +172,12 @@ final class GeneratorModel: ObservableObject {
         setenv("QIMG_PROFILE", "1", 1)
         if ProcessInfo.processInfo.arguments.contains("--gallery") { tab = 2 }
         if ProcessInfo.processInfo.arguments.contains("--editor") { tab = 1 }
+        if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "--max-steps"), i + 1 < ProcessInfo.processInfo.arguments.count {
+            setenv("QIMG_MAX_STEPS", ProcessInfo.processInfo.arguments[i + 1], 1)   // profiling runs
+        }
+        if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "--ane-attn-chunks"), i + 1 < ProcessInfo.processInfo.arguments.count {
+            setenv("QIMG_ANE_ATTN_CHUNKS", ProcessInfo.processInfo.arguments[i + 1], 1)   // GPU/ANE attention split
+        }
         // screenshots / demos: open Documents/edit_in.png in the editor with one sample circle
         if let demo = ["--edit-demo", "--edit-demo-page"].first(where: ProcessInfo.processInfo.arguments.contains),
            let img = UIImage(contentsOfFile: docs.appendingPathComponent("edit_in.png").path) {
@@ -522,7 +538,8 @@ final class GeneratorModel: ObservableObject {
         guard !running else { return }
         begin("Editing")
         let models = modelsDir, runtime = runtimeDir, docsDir = docs, seed = self.seed
-        let w = cg.width, h = cg.height
+        let w = cg.width, h = cg.height, gpu = editUsesGPU, refArea = editRefArea
+        _ = AppActivity.shared
         note("edit \(w)x\(h): \(instruction)")
         JobRunner.shared.start(title: "Editing image", subtitle: "\(w)×\(h) on the Neural Engine",
                                onMode: { bg in Task { @MainActor in self.background = bg } }) { [weak self] job in
@@ -532,6 +549,9 @@ final class GeneratorModel: ObservableObject {
             opts.resident = false; opts.prefetch = 2
             opts.shouldCancel = { job.cancelled }
             opts.waitToRetry = { _ in job.waitForForeground() }
+            opts.gpuAttention = gpu
+            opts.gpuAllowed = { AppActivity.shared.foreground }
+            opts.editRefArea = refArea
             do {
                 let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: runtime)
                 var last = ""

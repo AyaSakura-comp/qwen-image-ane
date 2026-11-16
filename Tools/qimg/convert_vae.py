@@ -16,7 +16,26 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import VAE_ST, MODELS  # noqa: E402
-from mil import Weights, Fn, program_text  # noqa: E402
+from mil import Weights, Fn as _Fn, program_text  # noqa: E402
+
+FAST_RMS = os.environ.get("QIMG_VAE_RMS", "rsq") == "rsq"
+
+
+class Fn(_Fn):
+    """Channel RMSNorm as x * rsqrt(reduce_sum_square(x/16)) (1.7x faster on the ANE than the concat trick, same
+    accuracy; from the VAE-encoder port). QIMG_VAE_RMS=concat restores the old programs."""
+
+    def rms_norm(self, x, shape, axis=-1, weight=None, eps=1e-6, name=None, prescale=1 / 16):
+        if not FAST_RMS or axis != 1:
+            return super().rms_norm(x, shape, axis, weight, eps, name)
+        C = shape[1]
+        r_shape = [shape[0], 1] + list(shape[2:])
+        xs = self.mul(x, self.scalar(prescale), shape)
+        ss = self.op(r_shape, f"reduce_sum_square(axes = {self.ints([1])}, keep_dims = {self.boolc(True)}, x = {xs})")
+        r = self.op(r_shape, f"rsqrt(epsilon = {self.scalar(max(eps * C * prescale * prescale, 1e-7))}, x = {ss})")
+        r = self.mul(r, self.scalar(np.sqrt(C) * prescale), r_shape)
+        y = self.mul(x, r, shape, None if weight is not None else name)
+        return self.mul(y, weight, shape, name) if weight is not None else y
 
 DIMS = [1152, 1152, 1152, 576, 288, 144]
 TUP = [True, True, True, False]

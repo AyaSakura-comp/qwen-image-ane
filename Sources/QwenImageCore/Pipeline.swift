@@ -20,6 +20,10 @@ public final class QwenImagePipeline {
         /// A stage failed mid-way (iOS suspended the app and aborted the ANE request): block until it can be retried
         /// and return true to redo just that stage / denoise step, false to fail.
         public var waitToRetry: ((Error) -> Bool)? = nil
+        /// Edits: area of the reference image relative to the output (1 = same size, as sd.cpp). Fewer reference
+        /// tokens make every denoise step cheaper (attention keys = prefix + target); 0.25-0.5 trade a little fidelity
+        /// in untouched areas for ~25-35% speed.
+        public var editRefArea = 1.0
         public init() {}
     }
 
@@ -137,13 +141,25 @@ public final class QwenImagePipeline {
         var t: [String: Double] = [:]
         let T0 = Date(), compiles0 = aneCompileCount
         func cancelled() throws { if o.shouldCancel?() == true { throw QIError.input("cancelled") } }
+        // reference size: same area as the output by default, or scaled down (multiples of 32)
+        let k = o.editRefArea.squareRoot()
+        let rw = max(64, Int((Double(o.width) * k / 32).rounded()) * 32), rh = max(64, Int((Double(o.height) * k / 32).rounded()) * 32)
+        var refImage = image
+        if rw != image.width || rh != image.height {
+            let c = CGContext(data: nil, width: rw, height: rh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            c.interpolationQuality = .high
+            c.draw(image, in: CGRect(x: 0, y: 0, width: rw, height: rh))
+            refImage = c.makeImage()!
+        }
+        t["ref_w"] = Double(rw); t["ref_h"] = Double(rh)
         // 1. vision encoder (Qwen3-VL ViT) -> image embeddings + DeepStack
         progress("Reading the image", 0.01)
         var tv = Date()
         let vision = try VisionEncoder(dir: dir("vision", "vision"), runtimeDir: runtimeDir.appendingPathComponent("vision"),
                                        resident: o.resident)
         vision.shouldCancel = o.shouldCancel
-        let vo = try vision.encode(image: image, width: o.width, height: o.height)
+        let vo = try vision.encode(image: refImage, width: rw, height: rh)
         t["vision"] = Date().timeIntervalSince(tv)
         try cancelled()
         // 2. text encoder with the image tokens
@@ -161,7 +177,7 @@ public final class QwenImagePipeline {
         progress("Encoding the reference", 0.12)
         tv = Date()
         let venc = try VAEEncoder(dir: dir("vae_enc", "vae_enc"))
-        let ref = try venc.encode(cgImage: image, width: o.width, height: o.height)
+        let ref = try venc.encode(cgImage: refImage, width: rw, height: rh)
         t["vae_encode"] = Date().timeIntervalSince(tv)
         if let dd = ProcessInfo.processInfo.environment["QIMG_DUMP_DIR"] {   // debugging: intermediate tensors
             let u = URL(fileURLWithPath: dd)
@@ -171,14 +187,16 @@ public final class QwenImagePipeline {
         try cancelled()
         // 4. DiT: reference prefix once, then 8 steps
         let dit = try DiTRunner(dir: ditDir, resident: o.resident, ahead: o.prefetch,
-                                runtimeDir: runtimeDir.appendingPathComponent("dit"), gpuAttention: false)
+                                runtimeDir: runtimeDir.appendingPathComponent("dit"), gpuAttention: o.gpuAttention)
+        dit.gpuAllowed = o.gpuAllowed
         dit.shouldCancel = o.shouldCancel
         dit.waitToRetry = o.waitToRetry
         let lat = try dit.runEdit(ctx: ctx, rows: toks.rows, visionStart: toks.visionStart, V: toks.V, ref: ref,
-                                  hr: o.height / 16, wr: o.width / 16, width: o.width, height: o.height, seed: o.seed) { s, f in
+                                  hr: rh / 16, wr: rw / 16, width: o.width, height: o.height, seed: o.seed) { s, f in
             progress(s, 0.14 + 0.80 * f)
         }
         t["dit_prefix"] = dit.timings.text
+        t["gpu_attention"] = dit.gpuName != nil ? 1 : 0
         t["denoise"] = dit.timings.denoise
         for (i, s) in dit.timings.perStep.enumerated() { t["step\(i + 1)"] = s }
         for (k, v) in dit.timings.phase { t["phase_" + k] = v }

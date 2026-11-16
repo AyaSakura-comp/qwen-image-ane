@@ -31,7 +31,8 @@ let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly =
 let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
 let enhanceOnly = flag("--enhance-only"), enhance = flag("--enhance") || enhanceOnly
 let editTest = opt("--edit-test")
-let editImage = opt("--edit")   // qimg --models <pack> --edit in.png --width W --height H "instruction"
+let editImage = opt("--edit")
+if let a = opt("--ref-area") { o.editRefArea = Double(a)! }   // qimg --models <pack> --edit in.png --width W --height H "instruction"
 let visionPack = opt("--vision"), visionImage = opt("--image"), visionSize = opt("--size"), visionDump = opt("--dump")
 let visionRepeat = Int(opt("--repeat") ?? "1")!, visionStream = flag("--stream")
 var prompt = args.joined(separator: " ")

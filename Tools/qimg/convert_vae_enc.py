@@ -128,7 +128,7 @@ def build_a(vw, sizes, tmax):
     fns, procs = [], []
     for k, (sw, sh) in enumerate(sizes):
         tw, th = tile_len(sw, tmax), tile_len(sh, tmax)
-        name = f"p{k}_s{sw}x{sh}"
+        name = f"p{k:02d}_s{sw}x{sh}"  # zero-padded: the ANE orders procedures by name
         fn = EncFn(name, [("a_x", [1, 4, th, tw])], W)
         emit_conv(W, vw, "encoder.conv_in", "ci", 16)
         x = fn.conv("a_x", "ci_w", "ci_b", [1, 96, th, tw])
@@ -187,7 +187,7 @@ def build_b(vw, sizes, bits):
     emit_b_weights(W, vw, bits)
     fns, procs = [], []
     for k, (sw, sh) in enumerate(sizes):
-        name = f"p{k}_s{sw}x{sh}"
+        name = f"p{k:02d}_s{sw}x{sh}"  # zero-padded: the ANE orders procedures by name
         h4, w4 = sh // 4, sw // 4
         fn = EncFn(name, [("a_x", [1, 192, h4, w4])], W)
         h, w = build_b_fn(fn, W, vw, h4, w4, bits)
