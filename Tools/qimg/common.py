@@ -5,7 +5,16 @@ import numpy as np
 import gguf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MODELS = os.path.join(ROOT, "models")
+MODELS = os.environ.get("QIMG_MODELS") or os.path.join(ROOT, "models")
+if not os.path.isdir(MODELS):  # git worktree: models/ only lives in the main checkout
+    try:
+        import subprocess
+        _common = subprocess.run(["git", "-C", ROOT, "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
+        _m = os.path.join(os.path.dirname(os.path.abspath(os.path.join(ROOT, _common))), "models")
+        if os.path.isdir(_m):
+            MODELS = _m
+    except OSError:
+        pass
 DIT_GGUF = os.path.join(MODELS, "qwen-image-2.1-turbo-Q4_K_M.gguf")
 TE_GGUF = os.path.join(MODELS, "Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf")
 VAE_ST = os.path.join(MODELS, "vae", "diffusion_pytorch_model.safetensors")
