@@ -28,6 +28,7 @@ let prepareOnly = flag("--prepare"), statusOnly = flag("--status"), hashesOnly =
 // --enhance: rewrite the prompt with Gemma 4 E2B on the ANE first (--enhance-only: print it and exit)
 let gemmaDir = opt("--gemma") ?? "/Volumes/Transcend/Developer/models"
 let enhanceOnly = flag("--enhance-only"), enhance = flag("--enhance") || enhanceOnly
+let editTest = opt("--edit-test")
 var prompt = args.joined(separator: " ")
 do {
     if tokensOnly {
@@ -99,6 +100,49 @@ do {
             print("prepared \(r.total): compiled \(r.compiled), cached \(r.cached), failed \(r.failed) in \(String(format: "%.0f", r.seconds))s")
             r.errors.forEach { print("  \($0)") }
         }
+        exit(0)
+    }
+    if let dir = editTest {
+        // Edit pipeline check against the fp32 reference (Tools/qimg/ref_edit.py dumps): TE (vision rows, M-RoPE,
+        // DeepStack, chunked prefill) and the DiT edit prefix + denoise, from the reference vision features / latents.
+        func f32(_ n: String) throws -> [Float] {
+            let d = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent(n))
+            return d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
+        func cosv(_ a: [Float], _ b: [Float]) -> Double {
+            var ab = 0.0, aa = 0.0, bb = 0.0
+            for i in 0..<min(a.count, b.count) { ab += Double(a[i]) * Double(b[i]); aa += Double(a[i] * a[i]); bb += Double(b[i] * b[i]) }
+            return ab / (aa.squareRoot() * bb.squareRoot() + 1e-30)
+        }
+        let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("meta.json"))) as! [String: Any]
+        let instr = meta["instruction"] as! String, gh = meta["gh"] as! Int, gw = meta["gw"] as! Int
+        let W = meta["W"] as! Int, Hh = meta["H"] as! Int, rhw = meta["ref_hw"] as! [Int]
+        let cfg = (try JSONSerialization.jsonObject(with: Data(contentsOf: models.appendingPathComponent("qimage.json"))) as? [String: Any]) ?? [:]
+        let te = try TextEncoder(dir: models.appendingPathComponent(cfg["te_edit"] as? String ?? "te_lut4e"))
+        let toks = te.editTokens(instruction: instr, gh: gh, gw: gw)
+        let refIds = (meta["ids"] as! [Int]).map { Int32($0) }
+        print("tokens: swift \(toks.ids.count) ref \(refIds.count) equal \(toks.ids == refIds) visionStart \(toks.visionStart)")
+        let vis = try f32("vis_main.f32"), deepAll = try f32("deep.f32")
+        let V = toks.V, Hd = 4096
+        let deep = (0..<3).map { Array(deepAll[($0 * V * Hd)..<(($0 + 1) * V * Hd)]) }
+        let (ctx, tes) = try te.encodeEdit(toks, vision: vis, deepstack: deep, resident: true)
+        let ra = try f32("ctx_a.f32"), rb = try f32("ctx_b.f32")
+        try ctx.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ctx_ane.f32"))
+        // text rows only (vision rows are unused downstream)
+        func textRows(_ x: [Float]) -> [Float] {
+            var o: [Float] = []
+            for r in 0..<toks.rows where r < toks.visionStart || r >= toks.visionStart + V { o += x[(r * Hd)..<((r + 1) * Hd)] }
+            return o
+        }
+        print(String(format: "TE %.1fs: ctx cos (text rows) vs ref a %.5f, vs ref b %.5f", tes, cosv(textRows(ctx), textRows(ra)), cosv(textRows(ctx), textRows(rb))))
+        let useRef = ProcessInfo.processInfo.environment["QIMG_EDIT_REFCTX"] != nil
+        if ProcessInfo.processInfo.environment["QIMG_EDIT_TE_ONLY"] != nil { exit(0) }
+        let pipe = try QwenImagePipeline(modelsDir: models, runtimeDir: FileManager.default.temporaryDirectory.appendingPathComponent("qimg-runtime"))
+        let lat = try pipe.editFromConditioning(ctx: useRef ? ra : ctx, rows: toks.rows, visionStart: toks.visionStart, V: V,
+                                                ref: try f32("ref_tok.f32"), hr: rhw[0], wr: rhw[1], width: W, height: Hh,
+                                                seed: 42, resident: o.resident, out: URL(fileURLWithPath: out))
+        if let rl = try? f32("ref_lat.f32") { print(String(format: "latents cos vs fp32 reference: %.5f", cosv(lat, rl))) }
+        print(out)
         exit(0)
     }
     if enhance {

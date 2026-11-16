@@ -312,8 +312,125 @@ public final class DiTRunner {
             progress?("text prefix", 0.03 * Double(b + 1) / Double(nb))   // the prefix is ~3% of the DiT work
         }
         timings.text = Date().timeIntervalSince(t1)
-        // ---- 8 Euler steps over the fixed Turbo schedule
         let (ic, isn) = cosSin(ang[L..<(L + S)], rows: Sp)
+        return try denoise(L: L, S: S, ic: ic, isn: isn, txtKV: txtKV, seed: seed, progress: progress)
+    }
+
+    /// Image editing (Qwen-Image-2.1): the prefix is the text context with the vision slots replaced by the reference
+    /// image's VAE-latent tokens; it runs once with t = 0 (text causal, reference bidirectional inside itself) and its
+    /// per-block K/V are cached; then the target is denoised exactly like text-to-image against that prefix.
+    /// ctx: text-encoder rows [R, 4096] (user part); vision slots at visionStart ..< visionStart + V (ignored);
+    /// ref: normalised reference latents [hr * wr, 64] (hr = refH / 16), with hr * wr == 4 * V.
+    public func runEdit(ctx: [Float], rows R: Int, visionStart vs: Int, V: Int, ref: [Float], hr: Int, wr: Int,
+                        width: Int, height: Int, seed: UInt64, progress: ((String, Double) -> Void)? = nil) throws -> [Float] {
+        let nR = hr * wr, A = vs, B = R - vs - V
+        precondition(nR == 4 * V && B >= 0 && A + B <= Lp)
+        let Pn = A + nR + B, Pp = (Pn + C - 1) / C * C
+        let hh = height / 16, ww = width / 16, S = hh * ww
+        let nb = blockCount, t1 = Date()
+        // positions (frame, row, col): text (p,p,p); reference image frame p with centred rows/cols, then p += max(hr, wr)
+        let ax = [16, 56, 56]
+        func freqs(_ d: Int) -> [Double] { (0..<(d / 2)).map { 1.0 / pow(10000.0, Double(2 * $0) / Double(d)) } }
+        let f = ax.map(freqs)
+        func row(_ a: Int, _ b: Int, _ c: Int) -> [Double] { f[0].map { Double(a) * $0 } + f[1].map { Double(b) * $0 } + f[2].map { Double(c) * $0 } }
+        var ang: [[Double]] = []
+        var p = 0
+        for _ in 0..<A { ang.append(row(p, p, p)); p += 1 }
+        for y in -(hr - hr / 2)..<(hr / 2) { for x in -(wr - wr / 2)..<(wr / 2) { ang.append(row(p, y, x)) } }
+        p += max(hr, wr)
+        for _ in 0..<B { ang.append(row(p, p, p)); p += 1 }
+        let tgtFrame = p
+        var tang: [[Double]] = []
+        for y in -(hh - hh / 2)..<(hh / 2) { for x in -(ww - ww / 2)..<(ww / 2) { tang.append(row(tgtFrame, y, x)) } }
+        // prefix embeddings: txt_in on the text rows (row-wise), img_in on the reference latents
+        var e16 = [Float16](repeating: 0, count: Lp * H)
+        for i in 0..<A { for k in 0..<H { e16[i * H + k] = Float16(ctx[i * H + k]) } }
+        for i in 0..<B { for k in 0..<H { e16[(A + i) * H + k] = Float16(ctx[(vs + V + i) * H + k]) } }
+        txtIn["p0_main", "a_e"].write(e16)
+        try txtIn.eval("p0_main")
+        let tx = txtIn["p0_main", "o_x"].readArray()
+        var x = [Float16](repeating: 0, count: Pp * H)
+        x.withUnsafeMutableBufferPointer { d in tx.withUnsafeBufferPointer { s in
+            _ = memcpy(d.baseAddress!, s.baseAddress!, A * H * 2)
+            _ = memcpy(d.baseAddress! + (A + nR) * H, s.baseAddress! + A * H, B * H * 2)
+        } }
+        var refp = [Float16](repeating: 0, count: ((nR + C - 1) / C) * C * 64)
+        for j in 0..<(nR * 64) { refp[j] = Float16(ref[j]) }
+        for ch in 0..<((nR + C - 1) / C) {
+            refp.withUnsafeBufferPointer { imgIn["p0_main", "a_z"].write($0.baseAddress! + ch * C * 64) }
+            try imgIn.eval("p0_main")
+            let o = imgIn["p0_main", "o_x"].readArray()
+            let rows = min(C, nR - ch * C)
+            x.withUnsafeMutableBufferPointer { d in o.withUnsafeBufferPointer { s in
+                _ = memcpy(d.baseAddress! + (A + ch * C) * H, s.baseAddress!, rows * H * 2)
+            } }
+        }
+        // prefix mask: text causal; reference rows see everything up to the end of the reference
+        var pm = [Float16](repeating: NEG_MASK, count: Pp * Pp)
+        for r in 0..<Pp {
+            let lim = r >= Pn ? 0 : (r >= A && r < A + nR) ? A + nR - 1 : r
+            for k in 0...lim { pm[r * Pp + k] = 0 }
+        }
+        let (pc, ps) = cosSin(ang[0..<Pn], rows: Pp)
+        let pa = try prefixAttention(T: Pp)
+        let KTp = pa["p0_attn", "b_k"], VTp = pa["p0_attn", "c_v"]
+        var kv: [([Float16], [Float16])] = []
+        for b in 0..<nb {
+            if shouldCancel?() == true { throw QIError.input("cancelled") }
+            let pr = try blocks.get(b)
+            if b == 0 { setMod(pr, row: 0) }
+            try layer(pr, x: &x, cos: pc, sin: ps, attn: pa, k0: 0, kvRows: Pp, mask: pm, maskCols: Pp)
+            var k = [Float16](repeating: 0, count: NH * Pn * HD), v = k
+            for h in 0..<NH {
+                k.withUnsafeMutableBufferPointer { _ = memcpy($0.baseAddress! + h * Pn * HD, KTp.f16 + h * Pp * HD, Pn * HD * 2) }
+                v.withUnsafeMutableBufferPointer { _ = memcpy($0.baseAddress! + h * Pn * HD, VTp.f16 + h * Pp * HD, Pn * HD * 2) }
+            }
+            kv.append((k, v))
+            blocks.done(b)
+            progress?("reference prefix", 0.10 * Double(b + 1) / Double(nb))
+        }
+        timings.text = Date().timeIntervalSince(t1)
+        let Sp = (S + C - 1) / C * C
+        let (ic, isn) = cosSin(tang[0..<S], rows: Sp)
+        return try denoise(L: Pn, S: S, ic: ic, isn: isn, txtKV: kv, seed: seed) { s, f in progress?(s, 0.10 + 0.90 * f) }
+    }
+
+    /// Masked attention over T prefix keys (query chunk C), compiled at runtime.
+    func prefixAttention(T: Int) throws -> Program {
+        let name = "attn_c\(C)_t\(T)_mask"
+        let hdr = "program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3500.14.1\"}, {\"coremlc-version\", \"3500.32.1\"}})]\n{\n"
+        let mil = hdr + """
+            func p0_attn<ios18>(tensor<fp16, [1, 32, \(C), 128]> a_q, tensor<fp16, [1, 32, \(T), 128]> b_k, tensor<fp16, [1, 32, \(T), 128]> c_v, tensor<fp16, [1, 1, \(C), \(T)]> j_mask) {
+                bool bF = const()[name = string("bF"), val = bool(false)];
+                bool bT = const()[name = string("bT"), val = bool(true)];
+                int32 ax = const()[name = string("ax"), val = int32(-1)];
+                tensor<int32, [4]> pm = const()[name = string("pm"), val = tensor<int32, [4]>([0, 2, 1, 3])];
+                tensor<int32, [3]> sh = const()[name = string("sh"), val = tensor<int32, [3]>([1, \(C), 4096])];
+                tensor<fp16, [1, 32, \(C), \(T)]> s = matmul(transpose_x = bF, transpose_y = bT, x = a_q, y = b_k)[name = string("s")];
+                tensor<fp16, [1, 32, \(C), \(T)]> sm = add(x = s, y = j_mask)[name = string("sm")];
+                tensor<fp16, [1, 32, \(C), \(T)]> a = softmax(axis = ax, x = sm)[name = string("a")];
+                tensor<fp16, [1, 32, \(C), 128]> o = matmul(transpose_x = bF, transpose_y = bF, x = a, y = c_v)[name = string("o")];
+                tensor<fp16, [1, \(C), 32, 128]> ot = transpose(perm = pm, x = o)[name = string("ot")];
+                tensor<fp16, [1, \(C), 4096]> o_o = reshape(shape = sh, x = ot)[name = string("o_o")];
+            } -> (o_o);
+        }
+
+        """
+        try mil.write(to: runtimeDir.appendingPathComponent(name + ".mil"), atomically: true, encoding: .utf8)
+        let e = ProgramEntry(name: name, mil: name + ".mil", bin: nil, procs: [ProcSpec(name: "p0_attn",
+            inputs: [TensorSpec(name: "a_q", shape: [1, NH, C, HD]), TensorSpec(name: "b_k", shape: [1, NH, T, HD]),
+                     TensorSpec(name: "c_v", shape: [1, NH, T, HD]), TensorSpec(name: "j_mask", shape: [1, 1, C, T])],
+            outputs: [TensorSpec(name: "o_o", shape: [1, C, H])])], weightBytes: 0)
+        let pr = try Program(entry: e, dir: runtimeDir)
+        pr.bindAll(pool)
+        return pr
+    }
+
+    /// 8 Euler steps over the fixed Turbo schedule: the target tokens attend to the cached prefix K/V (txtKV, L rows per
+    /// block) plus their own. ic/isn: target RoPE tables. Returns latents [S, 64].
+    func denoise(L: Int, S: Int, ic: [Float16], isn: [Float16], txtKV: [([Float16], [Float16])], seed: UInt64,
+                 progress: ((String, Double) -> Void)?) throws -> [Float] {
+        let Sp = (S + C - 1) / C * C, T = L + S, nb = blockCount
         var hybrid: AnyObject? = nil
         if #available(macOS 15.0, iOS 18.0, *), useGPUAttention {
             hybrid = try makeHybrid(n: Sp / C, T: T, L: L, S: S, cos: ic, sin: isn)
@@ -321,6 +438,10 @@ public final class DiTRunner {
         var ai: Program? = nil   // ANE image attention (only built when the ANE path runs)
         var rng = GaussianRNG(seed: seed)
         var lat = rng.normals(S * 64)
+        if let nf = ProcessInfo.processInfo.environment["QIMG_NOISE_FILE"],   // tests: start from a given noise [S, 64]
+           let d = try? Data(contentsOf: URL(fileURLWithPath: nf)), d.count == S * 64 * 4 {
+            lat = d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
         let t2 = Date()
         var nsteps = sigmas.count - 1
         if let m = ProcessInfo.processInfo.environment["QIMG_MAX_STEPS"].flatMap({ Int($0) }) { nsteps = min(nsteps, m) }  // timing only

@@ -103,4 +103,23 @@ public final class QwenImagePipeline {
         progress("Done", 1)
         return Result(rgba: img, latents: lat, width: o.width, height: o.height, timings: t, promptTokens: L)
     }
+
+    /// Edit from precomputed conditioning (tests): DiT edit prefix + denoise + VAE decode, PNG to `out`. Returns latents.
+    public func editFromConditioning(ctx: [Float], rows: Int, visionStart: Int, V: Int, ref: [Float], hr: Int, wr: Int,
+                                     width: Int, height: Int, seed: UInt64, resident: Bool, out: URL) throws -> [Float] {
+        let dit = try DiTRunner(dir: ditDir, resident: resident, ahead: 2, runtimeDir: runtimeDir.appendingPathComponent("dit"),
+                                gpuAttention: false)
+        let t0 = Date()
+        let lat = try dit.runEdit(ctx: ctx, rows: rows, visionStart: visionStart, V: V, ref: ref, hr: hr, wr: wr,
+                                  width: width, height: height, seed: seed) { s, f in
+            FileHandle.standardError.write("[\(String(format: "%5.1f", f * 100))%] \(s)\n".data(using: .utf8)!)
+        }
+        print(String(format: "DiT edit: prefix %.1fs, denoise %.1fs (%@), total %.1fs", dit.timings.text, dit.timings.denoise,
+                     dit.timings.perStep.map { String(format: "%.1f", $0) }.joined(separator: " "), Date().timeIntervalSince(t0)))
+        dit.release()
+        let vae = try VAEDecoder(dir: vaeDir)
+        let img = try vae.decode(lat: lat, width: width, height: height)
+        try writePNG(makeImage(img, width: width, height: height)!, to: out)
+        return lat
+    }
 }
