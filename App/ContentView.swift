@@ -23,6 +23,7 @@ struct CreateView: View {
     @State private var confirmCancel = false
     @State private var showSettings = false
     @State private var showEnhanced = true
+    @AppStorage("showLog") private var showLog = true
     @FocusState private var promptFocused: Bool
 
     var body: some View {
@@ -34,6 +35,7 @@ struct CreateView: View {
                     promptCard
                     optionsCard
                     generateButton
+                    logCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
@@ -182,6 +184,41 @@ struct CreateView: View {
         }
     }
 
+    /// Profiling of the last run + the live log (kept open/closed across launches).
+    var logCard: some View {
+        Card {
+            DisclosureGroup(isExpanded: $showLog) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let it = model.lastItem, let t = it.timings, !model.running {
+                        ProfileView(timings: t, width: it.width, height: it.height, thermalStart: it.thermalStart)
+                        Divider()
+                    }
+                    HStack {
+                        Text("即時紀錄").font(.caption.weight(.semibold))
+                        Spacer()
+                        Button { UIPasteboard.general.string = model.log.joined(separator: "\n") } label: {
+                            Label("複製", systemImage: "doc.on.doc").font(.caption)
+                        }
+                    }
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            Text(model.log.suffix(80).joined(separator: "\n"))
+                                .font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).id("end")
+                        }
+                        .frame(height: 160)
+                        .padding(8)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        .onChange(of: model.log.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                Label("效能紀錄（profiling）", systemImage: "chart.bar.xaxis").font(.subheadline.weight(.semibold))
+            }
+        }
+    }
+
     var generateButton: some View {
         VStack(spacing: 10) {
             if model.running {
@@ -282,6 +319,12 @@ struct DetailView: View {
                 if !item.prompt.isEmpty { promptBlock("描述", item.prompt, key: "p") }
                 if let e = item.enhancedPrompt { promptBlock("補齊後的描述（實際送進模型）", e, key: "e") }
                 if item.prompt.isEmpty { Text("這張圖是舊版本產生的，沒有記錄描述。").font(.caption).foregroundStyle(.secondary) }
+                if let t = item.timings {
+                    Card {
+                        Label("效能紀錄（profiling）", systemImage: "chart.bar.xaxis").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ProfileView(timings: t, width: item.width, height: item.height, thermalStart: item.thermalStart)
+                    }
+                }
 
                 VStack(spacing: 10) {
                     Button { model.reuse(item); dismiss() } label: {

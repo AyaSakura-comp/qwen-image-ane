@@ -156,7 +156,8 @@ final class GeneratorModel: ObservableObject {
     }
 
     func onLaunch() {
-        if ProcessInfo.processInfo.arguments.contains("--profile") { setenv("QIMG_PROFILE", "1", 1) }
+        // phase timings (qkv / attention / post / copy) are always recorded: they are kept with every image
+        setenv("QIMG_PROFILE", "1", 1)
         if ProcessInfo.processInfo.arguments.contains("--gallery") { tab = 1 }
         // show the latest creation on the create tab
         if image == nil, let it = history.items.first, let img = UIImage(contentsOfFile: history.url(it).path) {
@@ -353,18 +354,27 @@ final class GeneratorModel: ObservableObject {
     }
 
     /// Runs on the job thread: returns the enhanced prompt (or the original one if Gemma is unavailable / fails).
+    /// Gemma timings of the current job (written on the job thread, read when the job finishes).
+    final class Box: @unchecked Sendable { private let l = NSLock(); private var v: [String: Double] = [:]
+        func set(_ x: [String: Double]) { l.lock(); v = x; l.unlock() }
+        func get() -> [String: Double] { l.lock(); defer { l.unlock() }; return v } }
+    nonisolated let gemmaTimings = Box()
+
     nonisolated func enhancePrompt(_ prompt: String, gemma: URL, job: BackgroundJob,
                                    ui: @escaping (String, String) -> Void) -> String {
         let cache = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("gemma-ane")
         do {
             ui("Loading Gemma (prompt enhancer)", "")
+            let tl = Date()
             let pe = try PromptEnhancer(ggufURL: gemma.appendingPathComponent("gemma-4-E2B_q4_0-it.gguf"),
                                         drafterDir: gemma.appendingPathComponent("assistant"), cacheDir: cache,
                                         progress: { ui("Gemma: \($0)", "") })
+            let loadS = Date().timeIntervalSince(tl)
             ui("Enhancing prompt", "")
             let r = try pe.enhance(prompt, onText: { ui("Enhancing prompt", $0) }, shouldCancel: { job.cancelled })
             pe.release()
             ui(String(format: "enhanced in %.1fs (%d tokens) — %@", r.seconds, r.tokens, pe.loadReport), r.prompt)
+            gemmaTimings.set(["gemma_load": loadS, "gemma_enhance": r.seconds, "gemma_tok_s": Double(r.tokens) / max(r.seconds, 1e-3)])
             return r.prompt
         } catch {
             ui("prompt enhancer unavailable: \(error.localizedDescription) — using the prompt as typed", "")
@@ -378,6 +388,7 @@ final class GeneratorModel: ObservableObject {
         if !prepared && !force { prepare(thenGenerate: true); return }
         begin("Generating"); image = nil; savedURL = nil
         let rawPrompt = self.prompt, size = self.size, seed = self.seed
+        let thermal0 = ProcessInfo.processInfo.thermalState.rawValue
         let models = modelsDir, runtime = runtimeDir, docsDir = docs
         let gemma = (enhance && !ProcessInfo.processInfo.arguments.contains("--no-enhance")) ? gemmaDir : nil
         enhancedPrompt = ""
@@ -395,6 +406,7 @@ final class GeneratorModel: ObservableObject {
             opts.gpuAttention = ProcessInfo.processInfo.arguments.contains("--gpu")
             opts.gpuAllowed = { AppActivity.shared.foreground }
             var prompt = rawPrompt
+            self?.gemmaTimings.set([:])
             if let gemma {
                 prompt = self?.enhancePrompt(rawPrompt, gemma: gemma, job: job) { stage, text in
                     Task { @MainActor in
@@ -422,9 +434,13 @@ final class GeneratorModel: ObservableObject {
                 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
                 let file = outDir.appendingPathComponent("qimg_\(r.width)x\(r.height)_s\(seed)_\(Int(Date().timeIntervalSince1970)).png")
                 if let cg { try? writePNG(cg, to: file) }
+                var timings = r.timings
+                for (k, v) in self?.gemmaTimings.get() ?? [:] { timings[k] = v }
+                timings["thermal_end"] = Double(ProcessInfo.processInfo.thermalState.rawValue)
                 let item = HistoryItem(file: file.lastPathComponent, prompt: rawPrompt,
                                        enhancedPrompt: prompt == rawPrompt ? nil : prompt,
-                                       width: r.width, height: r.height, seed: seed, seconds: r.timings["total"], date: Date())
+                                       width: r.width, height: r.height, seed: seed, seconds: r.timings["total"], date: Date(),
+                                       timings: timings, thermalStart: thermal0)
                 let t = r.timings.sorted { $0.key < $1.key }.map { String(format: "%@ %.1fs", $0.key, $0.value) }.joined(separator: ", ")
                 Task { @MainActor in
                     guard let self else { return }
