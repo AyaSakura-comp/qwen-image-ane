@@ -252,7 +252,7 @@ do {
     let img = makeImage(r.rgba, width: r.width, height: r.height)!
     try writePNG(img, to: URL(fileURLWithPath: out))
     let cs = crop.split(separator: "x").compactMap { Int($0) }
-    if cs.count == 2, (cs[0], cs[1]) != (r.width, r.height), cs[0] <= r.width, cs[1] <= r.height {
+    if cs.count == 2, cs[0] > 0, cs[1] > 0, (cs[0], cs[1]) != (r.width, r.height), cs[0] <= r.width, cs[1] <= r.height {
         try writePNG(makeImage(r.rgba, width: r.width, height: r.height, crop: (cs[0], cs[1]))!,
                      to: URL(fileURLWithPath: out.replacingOccurrences(of: ".png", with: "_\(cs[0])x\(cs[1]).png")))
     }
