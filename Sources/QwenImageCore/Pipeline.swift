@@ -153,36 +153,45 @@ public final class QwenImagePipeline {
             refImage = c.makeImage()!
         }
         t["ref_w"] = Double(rw); t["ref_h"] = Double(rh)
-        // 1. vision encoder (Qwen3-VL ViT) -> image embeddings + DeepStack
-        progress("Reading the image", 0.01)
-        var tv = Date()
-        let vision = try VisionEncoder(dir: dir("vision", "vision"), runtimeDir: runtimeDir.appendingPathComponent("vision"),
-                                       resident: o.resident)
-        vision.shouldCancel = o.shouldCancel
-        let vo = try vision.encode(image: refImage, width: rw, height: rh)
-        t["vision"] = Date().timeIntervalSince(tv)
-        try cancelled()
-        // 2. text encoder with the image tokens
-        progress("Text encoder", 0.04)
-        let te = try TextEncoder(dir: dir("te_edit", cfg["te"] as? String ?? "te_lut4e"))
-        te.shouldCancel = o.shouldCancel
-        let toks = te.editTokens(instruction: instruction, gh: vo.gridH / 2, gw: vo.gridW / 2)
-        guard toks.V == vo.tokens else { throw QIError.badModel("vision tokens \(vo.tokens) != grid \(toks.V)") }
-        let (ctx, tes) = try te.encodeEdit(toks, vision: vo.embeds, deepstack: vo.deepstack, resident: o.resident) { i, n in
-            progress("Text encoder \(i)/\(n)", 0.04 + 0.08 * Double(i) / Double(n))
-        }
-        t["text_encoder"] = tes
+        // 1-2. vision encoder (Qwen3-VL ViT) and the text encoder with the image tokens. Scoped so both are released
+        //      before the DiT loads: an 8-bit text encoder (6.9 GB) next to an 8-bit DiT (6.6 GB) swapped a 16 GB Mac
+        //      until program files failed to open; on a phone it keeps the peak at the larger stage, not the sum.
+        let (toks, ctx): (EditTokens, [Float]) = try {
+            progress("Reading the image", 0.01)
+            let tv = Date()
+            let vision = try VisionEncoder(dir: dir("vision", "vision"), runtimeDir: runtimeDir.appendingPathComponent("vision"),
+                                           resident: o.resident)
+            vision.shouldCancel = o.shouldCancel
+            let vo = try vision.encode(image: refImage, width: rw, height: rh)
+            t["vision"] = Date().timeIntervalSince(tv)
+            if let dd = ProcessInfo.processInfo.environment["QIMG_DUMP_DIR"] {   // debugging: the vision outputs
+                let u = URL(fileURLWithPath: dd)
+                try? vo.embeds.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: u.appendingPathComponent("d_vision.f32"))
+                try? vo.deepstack.flatMap { $0 }.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: u.appendingPathComponent("d_deep.f32"))
+            }
+            try cancelled()
+            progress("Text encoder", 0.04)
+            let te = try TextEncoder(dir: dir("te_edit", cfg["te"] as? String ?? "te_lut4e"))
+            te.shouldCancel = o.shouldCancel
+            let toks = te.editTokens(instruction: instruction, gh: vo.gridH / 2, gw: vo.gridW / 2)
+            guard toks.V == vo.tokens else { throw QIError.badModel("vision tokens \(vo.tokens) != grid \(toks.V)") }
+            let (ctx, tes) = try te.encodeEdit(toks, vision: vo.embeds, deepstack: vo.deepstack, resident: o.resident) { i, n in
+                progress("Text encoder \(i)/\(n)", 0.04 + 0.08 * Double(i) / Double(n))
+            }
+            t["text_encoder"] = tes
+            return (toks, ctx)
+        }()
         try cancelled()
         // 3. VAE encoder -> reference latents
         progress("Encoding the reference", 0.12)
-        tv = Date()
+        var tv = Date()
         let venc = try VAEEncoder(dir: dir("vae_enc", "vae_enc"))
         let ref = try venc.encode(cgImage: refImage, width: rw, height: rh)
         t["vae_encode"] = Date().timeIntervalSince(tv)
         if let dd = ProcessInfo.processInfo.environment["QIMG_DUMP_DIR"] {   // debugging: intermediate tensors
             let u = URL(fileURLWithPath: dd)
             func w(_ a: [Float], _ n: String) { try? a.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: u.appendingPathComponent(n)) }
-            w(vo.embeds, "d_vision.f32"); w(vo.deepstack.flatMap { $0 }, "d_deep.f32"); w(ctx, "d_ctx.f32"); w(ref, "d_ref.f32")
+            w(ctx, "d_ctx.f32"); w(ref, "d_ref.f32")   // (d_vision / d_deep are written by the vision stage)
         }
         try cancelled()
         // 4. DiT: reference prefix once, then 8 steps
